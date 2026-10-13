@@ -63,6 +63,7 @@ async def upload_pdf(
     document = Document(
         filename=result["filename"],
         file_path=result["file_path"],
+        s3_key=result.get("s3_key"),
         user_id=current_user.id,
         page_count=result["page_count"],
         conversation_id=conversation_id,

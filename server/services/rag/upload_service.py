@@ -4,6 +4,7 @@ import uuid
 from pathlib import PurePosixPath, PureWindowsPath
 
 from server.config import settings
+from server.services.providers import s3_service
 
 # Upload folder
 UPLOAD_FOLDER = settings.UPLOAD_DIR
@@ -31,7 +32,15 @@ def safe_display_name(raw_name):
 
 def save_uploaded_file(file, user_id):
     """
-    Save an uploaded PDF and return (path on disk, name to show the user).
+    Save an uploaded PDF.
+
+    Returns (path on disk, name to show the user, S3 key or None).
+
+    The local copy is still written because the rest of ingestion reads the
+    file from disk. It is not durable: the container's volume does not survive
+    a deployment, which is why the object is also stored in S3 whenever one is
+    configured. With S3_BUCKET unset -- development and the test suite -- this
+    behaves exactly as it did before.
     """
 
     # Create upload folder if it doesn't exist
@@ -55,4 +64,15 @@ def save_uploaded_file(file, user_id):
     with destination.open("wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    return destination, display_name
+    s3_key = None
+
+    if settings.s3_configured:
+        # A failure here fails the upload. Reporting success for a file that
+        # will not survive the next deployment is the worse outcome: the user
+        # would find out when their document stopped answering questions.
+        s3_key = s3_service.upload_file(
+            destination,
+            s3_service.build_key(user_id, destination.name),
+        )
+
+    return destination, display_name, s3_key

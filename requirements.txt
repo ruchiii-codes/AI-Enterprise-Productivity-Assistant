@@ -58,3 +58,8 @@ python-dateutil==2.9.0.post0
 
 # --- MCP ---
 mcp==2.0.0
+
+# --- Object storage ---
+# Credentials are never configured here: boto3 resolves the EC2 instance role
+# on Elastic Beanstalk, and a developer's own profile locally.
+boto3==1.43.112

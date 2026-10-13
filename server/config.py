@@ -72,6 +72,19 @@ class Settings(BaseSettings):
     CHROMA_DIR: Path = BASE_DIR / "data" / "chroma_db"
 
     # -----------------------------
+    # Object storage
+    # -----------------------------
+    # Uploaded PDFs live in S3 rather than on the instance: the container's
+    # volume does not survive a deployment, so a file written there outlives
+    # neither a redeploy nor an instance replacement, while its row in
+    # Postgres does.
+    #
+    # Unset means local-only storage, which is the right default for
+    # development and for the test suite.
+    S3_BUCKET: Optional[str] = None
+    S3_PREFIX: str = "uploads"
+
+    # -----------------------------
     # Database
     # -----------------------------
     DATABASE_URL: str = f"sqlite:///{(BASE_DIR / 'assistant.db').as_posix()}"
@@ -194,6 +207,10 @@ class Settings(BaseSettings):
             origins.append(self.FRONTEND_URL)
 
         return origins
+
+    @property
+    def s3_configured(self) -> bool:
+        return bool(self.S3_BUCKET)
 
     @property
     def email_configured(self) -> bool:

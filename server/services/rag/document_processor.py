@@ -29,7 +29,7 @@ def process_document(
 
     # Save PDF. The name on disk is generated; display_name is what the user
     # actually uploaded, kept for the documents list and the chunk metadata.
-    file_path, display_name = save_uploaded_file(file, user_id)
+    file_path, display_name, s3_key = save_uploaded_file(file, user_id)
 
     # Get PDF page count
     page_count = len(PdfReader(str(file_path)).pages)
@@ -90,6 +90,7 @@ def process_document(
     "message": "File uploaded successfully.",
     "filename": display_name,
     "file_path": str(file_path),
+    "s3_key": s3_key,
     "page_count": page_count,
     "characters": len(text),
     "chunks": len(child_chunks),

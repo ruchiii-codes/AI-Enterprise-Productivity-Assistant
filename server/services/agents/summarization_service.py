@@ -1,11 +1,15 @@
+import logging
 from pathlib import Path
 
 from server.config import settings
 from server.db.base import SessionLocal
 from server.db.models import Document
 from server.services.agents.retriever_agent import retrieve
+from server.services.providers import s3_service
 from server.services.providers.llm_service import generate_response
 from server.services.rag.pdf_service import extract_text_from_pdf
+
+logger = logging.getLogger(__name__)
 
 
 def summarize_latest_pdf(user_id=None, conversation_id=None):
@@ -36,29 +40,50 @@ def summarize_latest_pdf(user_id=None, conversation_id=None):
             .order_by(Document.id.desc())
             .first()
         )
+
+        if document is None:
+            return None
+
+        s3_key = document.s3_key
+        local_path = document.file_path
     finally:
         db.close()
 
-    if document is None:
-        return None
+    temporary_download = None
 
-    pdf_path = Path(document.file_path)
+    if s3_key:
+        # The durable copy. A failure here returns None rather than raising:
+        # this function already answers None when it cannot read a document,
+        # and a transient storage error should not turn a chat request into a
+        # 500.
+        try:
+            pdf_path = s3_service.download_to_temp(s3_key)
+        except Exception:
+            logger.exception("Could not fetch document object %s", s3_key)
+            return None
 
-    # Rows written on another machine hold a path that does not resolve here,
-    # so fall back to the stored file's name in the current upload directory.
-    if not pdf_path.exists():
-        pdf_path = settings.UPLOAD_DIR / pdf_path.name
+        temporary_download = pdf_path
 
-    # Never read outside the upload directory, whatever the row says.
-    if pdf_path.resolve().parent != settings.UPLOAD_DIR.resolve():
-        return None
+    else:
+        # Legacy rows, written before object storage existed.
+        pdf_path = Path(local_path)
 
-    if not pdf_path.exists():
-        return None
+        # Rows written on another machine hold a path that does not resolve
+        # here, so fall back to the stored file's name in the upload directory.
+        if not pdf_path.exists():
+            pdf_path = settings.UPLOAD_DIR / pdf_path.name
 
-    document_text = extract_text_from_pdf(str(pdf_path))
+        # Never read outside the upload directory, whatever the row says.
+        if pdf_path.resolve().parent != settings.UPLOAD_DIR.resolve():
+            return None
 
-    prompt = f"""
+        if not pdf_path.exists():
+            return None
+
+    try:
+        document_text = extract_text_from_pdf(str(pdf_path))
+
+        prompt = f"""
 You are an AI assistant.
 
 Summarize the following document.
@@ -74,7 +99,12 @@ Document:
 {document_text}
 """
 
-    return generate_response(prompt)
+        return generate_response(prompt)
+
+    finally:
+        # Reliably, including when extraction or the model call raises.
+        if temporary_download is not None:
+            temporary_download.unlink(missing_ok=True)
 
 
 def summarize_topic(question: str, user_id=None, conversation_id=None):

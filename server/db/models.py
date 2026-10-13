@@ -264,6 +264,14 @@ class Document(Base):
         nullable=False,
     )
 
+    # The object key in S3. Nullable because rows written before object
+    # storage existed have only file_path, and because leaving that column
+    # untouched is what makes a rollback to the previous version safe.
+    s3_key = Column(
+        String,
+        nullable=True,
+    )
+
     user_id = Column(
         Integer,
         ForeignKey("users.id"),
