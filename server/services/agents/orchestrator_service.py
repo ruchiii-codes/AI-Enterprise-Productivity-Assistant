@@ -50,7 +50,10 @@ def execute(
             conversation_id=conversation_id,
         )
 
-        if summary is None:
+        # Not `is None`: generate_response coerces a null reply from the model
+        # to "", so an empty summary has to reach this same message instead of
+        # being handed to the user as a blank answer.
+        if not summary:
             return {
                 "answer": "No relevant information found.",
                 "sources": [],

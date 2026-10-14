@@ -55,7 +55,19 @@ def generate_response(messages, name: str = "llm-call"):
             name=name,
         )
 
-        answer = response.choices[0].message.content
+        answer = response.choices[0].message.content or ""
+
+        if not answer:
+            # The SDK types content as Optional[str], and gpt-oss-20b returns
+            # its reasoning in a separate field -- a reply that spends its
+            # budget there arrives with content empty. Every caller treats this
+            # as a string, so coerce once here rather than in six places.
+            #
+            # Logged because an empty reply is otherwise indistinguishable from
+            # a model that had nothing to say. The call name only: the prompt
+            # and the reply carry document and conversation content, which must
+            # not reach CloudWatch.
+            logger.warning("OpenRouter returned empty content (call=%s)", name)
 
         logger.info("Response received successfully")
 
