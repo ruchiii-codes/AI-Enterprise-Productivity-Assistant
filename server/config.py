@@ -85,6 +85,19 @@ class Settings(BaseSettings):
     S3_PREFIX: str = "uploads"
 
     # -----------------------------
+    # Vector store
+    # -----------------------------
+    # Which store answers retrieval. Writes always go to both, so this can be
+    # flipped either way without a deployment and without a backfill: the
+    # store that is not being read is still kept current.
+    #
+    # Chroma remains the default because switching reads is the last step,
+    # taken only once the Postgres copy has been seen to work. Chroma's own
+    # data lives on the container's volume, which does not survive a
+    # deployment -- the reason for keeping vectors in Postgres at all.
+    VECTOR_STORE: str = "chroma"
+
+    # -----------------------------
     # Database
     # -----------------------------
     DATABASE_URL: str = f"sqlite:///{(BASE_DIR / 'assistant.db').as_posix()}"
@@ -211,6 +224,15 @@ class Settings(BaseSettings):
     @property
     def s3_configured(self) -> bool:
         return bool(self.S3_BUCKET)
+
+    @property
+    def pgvector_reads(self) -> bool:
+        """True when retrieval should read from Postgres rather than Chroma.
+
+        Compared loosely because the value arrives as an Elastic Beanstalk
+        environment property, typed by hand.
+        """
+        return self.VECTOR_STORE.strip().lower() == "pgvector"
 
     @property
     def email_configured(self) -> bool:

@@ -1,6 +1,9 @@
 import logging
 
-from server.services.rag import bm25_store
+from sqlalchemy.exc import SQLAlchemyError
+
+from server.config import settings
+from server.services.rag import bm25_store, pgvector_service
 from server.services.rag.bm25_service import bm25_search
 from server.services.rag.chroma_service import (
     get_parent_documents,
@@ -14,6 +17,48 @@ from server.services.rag.query_rewrite_service import rewrite_query
 from server.services.rag.reranker_service import rerank_documents
 
 logger = logging.getLogger(__name__)
+
+
+def _search(query_embedding, user_id=None, conversation_id=None):
+    """Query whichever store is configured to answer reads.
+
+    Both stores are written on every upload, so this choice is a read-side
+    preference only -- switching it needs an environment property and a
+    restart, not a deployment or a backfill, and switching back is the
+    rollback.
+
+    Falls through to Chroma when Postgres cannot hold vectors at all, which is
+    the case on SQLite: development would otherwise break on a flag meant for
+    production.
+    """
+    if settings.pgvector_reads and pgvector_service.is_available():
+        try:
+            return pgvector_service.search_embeddings(
+                query_embedding,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+
+        # Database faults only -- a missing table because the flag was set
+        # before the migration ran, or a connection lost mid-request. This
+        # path has no error handling above it: execute() is called outside the
+        # try in chat_service, so an escaping error is a 500 on every chat
+        # turn until someone unsets the property. Chroma is written on every
+        # upload, so it can still answer; degraded beats unavailable.
+        #
+        # Deliberately not `except Exception`: a TypeError or AttributeError
+        # from pgvector_service is a bug in this code, and hiding it behind
+        # results that look correct is how it would survive to production.
+        except SQLAlchemyError:
+            logger.exception(
+                "Postgres retrieval failed; falling back to Chroma"
+            )
+
+    return search_embeddings(
+        query_embedding,
+        user_id=user_id,
+        conversation_id=conversation_id,
+    )
 
 
 def search_documents(
@@ -42,7 +87,7 @@ def search_documents(
     for search_query in multi_queries:
         query_embedding = generate_query_embedding(search_query)
 
-        results = search_embeddings(
+        results = _search(
             query_embedding,
             user_id=user_id,
             conversation_id=conversation_id,
@@ -58,7 +103,7 @@ def search_documents(
     # HyDE retrieval
     hyde_embedding = generate_query_embedding(hypothetical_document)
 
-    hyde_results = search_embeddings(
+    hyde_results = _search(
         hyde_embedding,
         user_id=user_id,
         conversation_id=conversation_id,
