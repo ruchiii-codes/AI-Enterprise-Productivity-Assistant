@@ -113,6 +113,20 @@ def search_embeddings(
 def get_parent_documents(results):
     """
     Replace retrieved child chunks with their parent documents.
+
+    Deduplicated on the parent text, not on parent_id. parent_id is the
+    child's index within its own document, so every document in a
+    conversation has a chunk 0 -- keying on it silently discarded the second
+    document's match, and with it the answer, whenever a conversation held
+    more than one document. Parent text identifies a parent across documents,
+    and where two documents genuinely contain the same passage, returning it
+    once is what we want anyway.
+
+    distances is filtered in step with documents and metadatas. It used to be
+    left untouched while the other two shrank, which desynchronised all three:
+    search_documents extends three parallel lists and then zips them, so a
+    chunk was scored with another chunk's distance and passed or failed the
+    `< 1.8` filter on the wrong value.
     """
 
     if not results or not results.get("documents"):
@@ -121,26 +135,42 @@ def get_parent_documents(results):
     documents = results["documents"][0]
     metadatas = results["metadatas"][0]
 
+    # Query results always carry distances; a caller that built the dict by
+    # hand may not, and the placeholders keep zip() from truncating.
+    has_distances = bool(results.get("distances"))
+
+    distances = (
+        results["distances"][0]
+        if has_distances
+        else [None] * len(documents)
+    )
+
     parent_documents = []
     parent_metadatas = []
+    parent_distances = []
 
     seen_parents = set()
 
-    for document, metadata in zip(documents, metadatas):
-        parent_id = metadata.get("parent_id")
+    for document, metadata, distance in zip(
+        documents,
+        metadatas,
+        distances,
+    ):
+        parent = metadata.get("parent", document)
 
-        if parent_id in seen_parents:
+        if parent in seen_parents:
             continue
 
-        seen_parents.add(parent_id)
+        seen_parents.add(parent)
 
-        parent_documents.append(
-            metadata.get("parent", document)
-        )
-
+        parent_documents.append(parent)
         parent_metadatas.append(metadata)
+        parent_distances.append(distance)
 
     results["documents"][0] = parent_documents
     results["metadatas"][0] = parent_metadatas
+
+    if has_distances:
+        results["distances"][0] = parent_distances
 
     return results
