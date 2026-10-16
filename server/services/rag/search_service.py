@@ -207,10 +207,33 @@ def search_documents(
         # found" while the answer sits in the store.
         if not final_documents:
             logger.debug(
-                "Reranking returned nothing; falling back to %d semantic matches",
+                "Reranking returned nothing; falling back to the nearest of "
+                "%d semantic matches",
                 len(filtered_documents),
             )
-            final_documents = filtered_documents[:3]
+
+            # By distance, not by the order they were encountered. The lists
+            # above are built in dict-insertion order across the multi-query
+            # searches and then HyDE, so slicing them took whichever chunks
+            # happened to come back first. With two documents in one
+            # conversation competing for three slots, the chunk holding the
+            # answer was dropped often enough to look intermittent -- the
+            # query expansion runs at the model's default temperature, so the
+            # encounter order differs on every request.
+            #
+            # Sorting indices keeps document, metadata and distance aligned,
+            # and Python's sort is stable, so equal distances keep their
+            # original relative order instead of falling back to comparing
+            # document text.
+            nearest = sorted(
+                range(len(filtered_documents)),
+                key=lambda index: filtered_distances[index],
+            )[:3]
+
+            final_documents = [
+                filtered_documents[index]
+                for index in nearest
+            ]
 
         logger.debug(
             "Hybrid search: %d semantic + %d BM25 -> %d after reranking",

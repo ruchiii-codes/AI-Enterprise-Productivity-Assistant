@@ -93,3 +93,128 @@ def test_reranked_order_is_kept_when_reranking_returns_documents(
 
     assert result["prompt"] is not None
     assert result["documents"] == [ANSWER]
+
+
+# ------------------------------------------------- fallback ordering
+
+
+def candidates(pairs):
+    """A store result holding several chunks, in the given order.
+
+    `pairs` is (text, distance). The order is the order the chunks come back,
+    which is deliberately not the order of their distances.
+    """
+    return {
+        "documents": [[text for text, _ in pairs]],
+        "metadatas": [[
+            {
+                "filename": f"doc-{text}.pdf",
+                "chunk": index,
+                "parent_id": index,
+                "user_id": 7,
+                "conversation_id": 3,
+            }
+            for index, (text, _) in enumerate(pairs)
+        ]],
+        "distances": [[distance for _, distance in pairs]],
+    }
+
+
+def test_the_fallback_keeps_the_nearest_three_not_the_first_three(
+    monkeypatch, retrieval_stubs
+):
+    """The failure this fixes.
+
+    The candidate lists are built in dict-insertion order across the
+    multi-query searches and then HyDE, so slicing them took whichever chunks
+    came back first. With two documents in one conversation competing for
+    three slots, the chunk holding the answer was dropped often enough to look
+    intermittent -- query expansion runs at the model's default temperature, so
+    the encounter order differs on every request.
+    """
+    monkeypatch.setattr(
+        search_service,
+        "search_embeddings",
+        lambda *args, **kwargs: copy.deepcopy(
+            candidates([("far", 1.5), ("near", 0.1), ("mid", 0.9), ("last", 1.7)])
+        ),
+    )
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    result = search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    # By distance: 0.1, 0.9, 1.5. Encounter order would have given far/near/mid
+    # and dropped "mid"'s place to "far".
+    assert result["documents"] == ["near", "mid", "far"]
+
+    # "last" passes the 1.8 filter but is the furthest, so it loses its slot.
+    assert "last" not in result["documents"]
+
+
+def test_the_fallback_keeps_metadata_aligned_with_the_reordered_documents(
+    monkeypatch, retrieval_stubs
+):
+    """Sources must describe the chunks that were actually sent."""
+    monkeypatch.setattr(
+        search_service,
+        "search_embeddings",
+        lambda *args, **kwargs: copy.deepcopy(
+            candidates([("far", 1.5), ("near", 0.1), ("mid", 0.9)])
+        ),
+    )
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    result = search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    assert [metadata["filename"] for metadata in result["metadatas"]] == [
+        "doc-near.pdf",
+        "doc-mid.pdf",
+        "doc-far.pdf",
+    ]
+
+
+def test_equal_distances_keep_their_original_order(
+    monkeypatch, retrieval_stubs
+):
+    """Ties must not raise and must not depend on comparing document text.
+
+    Sorting indices with a distance-only key leans on Python's stable sort, so
+    equally distant chunks stay in the order the store returned them.
+    """
+    monkeypatch.setattr(
+        search_service,
+        "search_embeddings",
+        lambda *args, **kwargs: copy.deepcopy(
+            candidates([("a", 0.5), ("b", 0.5), ("c", 0.5), ("d", 0.9)])
+        ),
+    )
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    result = search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    assert result["documents"] == ["a", "b", "c"]
+
+
+def test_fewer_candidates_than_three_are_all_kept(
+    monkeypatch, retrieval_stubs
+):
+    monkeypatch.setattr(
+        search_service,
+        "search_embeddings",
+        lambda *args, **kwargs: copy.deepcopy(
+            candidates([("only", 1.4), ("nearer", 0.2)])
+        ),
+    )
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    result = search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    assert result["documents"] == ["nearer", "only"]
