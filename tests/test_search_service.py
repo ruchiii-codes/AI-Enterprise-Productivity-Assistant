@@ -15,7 +15,8 @@ import copy
 
 import pytest
 
-from server.services.rag import bm25_store, search_service
+from server.config import settings
+from server.services.rag import bm25_store, pgvector_service, search_service
 
 ANSWER = "Zephyr Industries reported quarterly revenue of 4.7 million rupees."
 
@@ -218,3 +219,106 @@ def test_fewer_candidates_than_three_are_all_kept(
     )
 
     assert result["documents"] == ["nearer", "only"]
+
+
+# ------------------------------------------------- candidate breadth
+
+
+def test_both_search_call_sites_request_the_wider_breadth(
+    monkeypatch, retrieval_stubs
+):
+    """The guard that matters.
+
+    Breadth is otherwise inherited from a top_k default in another module, so
+    a silent regression there would narrow retrieval with nothing to catch it.
+    One call for the expanded query, one for HyDE.
+    """
+    requested = []
+
+    def record(query_embedding, top_k=None, user_id=None, conversation_id=None):
+        requested.append(top_k)
+
+        return copy.deepcopy(candidates([("a", 0.2)]))
+
+    monkeypatch.setattr(search_service, "search_embeddings", record)
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    assert requested == [search_service.CANDIDATES_PER_QUERY] * 2
+    assert search_service.CANDIDATES_PER_QUERY == 10
+
+
+def test_the_postgres_path_receives_the_same_breadth(monkeypatch):
+    """Whichever store answers, it must be asked for the same number."""
+    monkeypatch.setattr(settings, "VECTOR_STORE", "pgvector")
+    monkeypatch.setattr(pgvector_service, "is_available", lambda: True)
+
+    seen = {}
+
+    def record(query_embedding, top_k=None, user_id=None, conversation_id=None):
+        seen["top_k"] = top_k
+
+        return {}
+
+    monkeypatch.setattr(pgvector_service, "search_embeddings", record)
+
+    search_service._search(object(), user_id=7, conversation_id=3)
+
+    assert seen["top_k"] == search_service.CANDIDATES_PER_QUERY
+
+
+def test_the_prompt_is_capped_at_the_context_limit(
+    monkeypatch, retrieval_stubs
+):
+    """Breadth is cheap, context is not: eight candidates, three sent."""
+    pairs = [(f"chunk{index}", 0.1 * (index + 1)) for index in range(8)]
+
+    monkeypatch.setattr(
+        search_service,
+        "search_embeddings",
+        lambda *args, **kwargs: copy.deepcopy(candidates(pairs)),
+    )
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    result = search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    assert search_service.CONTEXT_CHUNKS == 3
+    assert len(result["documents"]) == search_service.CONTEXT_CHUNKS
+    assert result["documents"] == ["chunk0", "chunk1", "chunk2"]
+
+
+def test_duplicate_candidates_do_not_occupy_context_slots(
+    monkeypatch, retrieval_stubs
+):
+    """A document mirrored twice stores each chunk at an identical distance.
+
+    Those copies must not spend the prompt's slots on one another -- which is
+    what happened in production once the resume and JD had each been mirrored
+    twice.
+    """
+    pairs = [
+        ("dup", 0.1),
+        ("dup", 0.1),
+        ("second", 0.3),
+        ("third", 0.5),
+        ("fourth", 0.7),
+    ]
+
+    monkeypatch.setattr(
+        search_service,
+        "search_embeddings",
+        lambda *args, **kwargs: copy.deepcopy(candidates(pairs)),
+    )
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    result = search_service.search_documents(
+        "Whose resume is this?", user_id=7, conversation_id=3
+    )
+
+    assert result["documents"] == ["dup", "second", "third"]
+    assert len(set(result["documents"])) == search_service.CONTEXT_CHUNKS

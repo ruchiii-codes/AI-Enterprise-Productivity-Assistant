@@ -18,8 +18,35 @@ from server.services.rag.reranker_service import rerank_documents
 
 logger = logging.getLogger(__name__)
 
+# How many chunks each expanded query fetches from the store.
+#
+# Three was too narrow once a conversation held more than one document: with
+# three multi-queries plus HyDE the whole request saw at most twelve rows out
+# of a conversation holding twenty-six distinct chunks, so a resume and a job
+# description competed for the same handful of slots and answers came back
+# from the wrong document.
+#
+# Duplicate rows made it worse. A document mirrored twice stores each chunk
+# with an identical embedding, so `ORDER BY embedding <-> ... LIMIT 3` spent
+# its slots on copies of one another -- two of the nearest chunk and one of
+# the second. Deduplication happens downstream, by which point the breadth
+# has already been lost. Ten leaves room for that.
+CANDIDATES_PER_QUERY = 10
 
-def _search(query_embedding, user_id=None, conversation_id=None):
+# How many reach the prompt. Deliberately unchanged at three: this is what
+# drives the answer call's size and latency, and a successful chat turn has
+# been measured at 61 s against a ~60 s origin timeout. Widening retrieval
+# above costs one larger SQL result per search; widening this would cost
+# generation time on every request.
+CONTEXT_CHUNKS = 3
+
+
+def _search(
+    query_embedding,
+    user_id=None,
+    conversation_id=None,
+    top_k=CANDIDATES_PER_QUERY,
+):
     """Query whichever store is configured to answer reads.
 
     Both stores are written on every upload, so this choice is a read-side
@@ -35,6 +62,7 @@ def _search(query_embedding, user_id=None, conversation_id=None):
         try:
             return pgvector_service.search_embeddings(
                 query_embedding,
+                top_k=top_k,
                 user_id=user_id,
                 conversation_id=conversation_id,
             )
@@ -56,6 +84,7 @@ def _search(query_embedding, user_id=None, conversation_id=None):
 
     return search_embeddings(
         query_embedding,
+        top_k=top_k,
         user_id=user_id,
         conversation_id=conversation_id,
     )
@@ -89,6 +118,7 @@ def search_documents(
 
         results = _search(
             query_embedding,
+            top_k=CANDIDATES_PER_QUERY,
             user_id=user_id,
             conversation_id=conversation_id,
         )
@@ -105,6 +135,7 @@ def search_documents(
 
     hyde_results = _search(
         hyde_embedding,
+        top_k=CANDIDATES_PER_QUERY,
         user_id=user_id,
         conversation_id=conversation_id,
     )
@@ -194,7 +225,7 @@ def search_documents(
         final_documents = rerank_documents(
             query=rewritten_query,
             documents=hybrid_documents,
-            top_k=3,
+            top_k=CONTEXT_CHUNKS,
             min_score=0.1,
         )
 
@@ -228,7 +259,7 @@ def search_documents(
             nearest = sorted(
                 range(len(filtered_documents)),
                 key=lambda index: filtered_distances[index],
-            )[:3]
+            )[:CONTEXT_CHUNKS]
 
             final_documents = [
                 filtered_documents[index]

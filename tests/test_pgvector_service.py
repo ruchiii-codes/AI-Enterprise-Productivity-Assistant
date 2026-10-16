@@ -531,7 +531,9 @@ def test_the_fallback_keeps_the_caller_scope(monkeypatch):
 
     seen = {}
 
-    def record(query_embedding, user_id=None, conversation_id=None):
+    def record(
+        query_embedding, top_k=None, user_id=None, conversation_id=None
+    ):
         seen["user_id"] = user_id
         seen["conversation_id"] = conversation_id
 
@@ -553,7 +555,9 @@ def test_the_scope_is_passed_through_to_whichever_store_answers(monkeypatch):
 
     seen = {}
 
-    def record(query_embedding, user_id=None, conversation_id=None):
+    def record(
+        query_embedding, top_k=None, user_id=None, conversation_id=None
+    ):
         seen["user_id"] = user_id
         seen["conversation_id"] = conversation_id
 
