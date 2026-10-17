@@ -108,12 +108,30 @@ def search_documents(
     multi_queries = generate_multi_queries(rewritten_query)
     hypothetical_document = generate_hypothetical_document(rewritten_query)
 
-    # Generate embedding from rewritten query
+    # The question as asked, searched alongside the rewrites rather than
+    # instead of them.
+    #
+    # Every other search signal is derived from the rewrite: multi-query and
+    # HyDE both take it as input, and it is what BM25 and the reranker score
+    # against. So nothing was anchored to the user's own wording, and one
+    # drifting rewrite moved all of retrieval at once. The rewrite resolves
+    # references from conversation history, which is what makes follow-ups
+    # work -- and also what lets a conversation about one document pull a
+    # question about another onto it.
+    #
+    # Deduplicated because a rewrite that changes nothing would otherwise
+    # cost a second identical search.
+    search_queries = list(dict.fromkeys([query] + multi_queries))
+
     all_documents = []
     all_metadatas = []
     all_distances = []
 
-    for search_query in multi_queries:
+    # Chunks the question as asked found. Kept so that the context cannot end
+    # up composed entirely of what the rewrites found -- see the fallback.
+    primary_documents = set()
+
+    for search_query in search_queries:
         query_embedding = generate_query_embedding(search_query)
 
         results = _search(
@@ -124,6 +142,9 @@ def search_documents(
         )
 
         results = get_parent_documents(results)
+
+        if search_query == query:
+            primary_documents.update(results["documents"][0])
 
         all_documents.extend(results["documents"][0])
         all_metadatas.extend(results["metadatas"][0])
@@ -202,6 +223,23 @@ def search_documents(
             "distances": [],
         }
 
+    # Candidates ordered by distance, and the nearest one the question as
+    # asked found. Both are needed by the selection below, whichever path
+    # chooses the context.
+    by_distance = sorted(
+        range(len(filtered_documents)),
+        key=lambda index: filtered_distances[index],
+    )
+
+    nearest_primary = next(
+        (
+            filtered_documents[index]
+            for index in by_distance
+            if filtered_documents[index] in primary_documents
+        ),
+        None,
+    )
+
     # Default (semantic only)
     final_documents = filtered_documents
 
@@ -222,8 +260,15 @@ def search_documents(
             dict.fromkeys(filtered_documents + bm25_results)
         )
 
+        # Scored against the question as asked, not the rewrite. BM25 above
+        # only adds candidates, so it cannot discard anything -- but the
+        # reranker returns a subset, so ranking by the rewrite is a path by
+        # which a chunk found for the user's own wording is dropped. It is
+        # inert on this content today (unbounded logits, measured at -11.5 to
+        # -11.0 against a 0.1 floor), so this changes nothing yet; it stops
+        # being a latent discard if the floor is ever retuned.
         final_documents = rerank_documents(
-            query=rewritten_query,
+            query=query,
             documents=hybrid_documents,
             top_k=CONTEXT_CHUNKS,
             min_score=0.1,
@@ -244,27 +289,47 @@ def search_documents(
             )
 
             # By distance, not by the order they were encountered. The lists
-            # above are built in dict-insertion order across the multi-query
-            # searches and then HyDE, so slicing them took whichever chunks
-            # happened to come back first. With two documents in one
-            # conversation competing for three slots, the chunk holding the
-            # answer was dropped often enough to look intermittent -- the
-            # query expansion runs at the model's default temperature, so the
-            # encounter order differs on every request.
+            # above are built in dict-insertion order across the searches, so
+            # slicing them took whichever chunks happened to come back first.
             #
             # Sorting indices keeps document, metadata and distance aligned,
             # and Python's sort is stable, so equal distances keep their
-            # original relative order instead of falling back to comparing
-            # document text.
-            nearest = sorted(
-                range(len(filtered_documents)),
-                key=lambda index: filtered_distances[index],
-            )[:CONTEXT_CHUNKS]
-
+            # original relative order instead of comparing document text.
             final_documents = [
                 filtered_documents[index]
-                for index in nearest
+                for index in by_distance[:CONTEXT_CHUNKS]
             ]
+
+        # One slot for the question as asked, whichever path chose the rest.
+        #
+        # Outside the fallback deliberately. Reranking returns a SUBSET, so
+        # when it does produce results it can exclude the chunk the user's own
+        # wording found -- and a reservation that only ran when reranking came
+        # back empty would not save it. The cross-encoder is inert on this
+        # content today, which is why that path needs a test rather than
+        # trust.
+        #
+        # The distances behind these candidates are not comparable with one
+        # another: each was measured to a different query vector, so a chunk
+        # at 0.9 from the real question and one at 0.4 from a rewrite are not
+        # on the same scale. That is how a job-description header lost its
+        # place to resume chunks.
+        #
+        # The check is for ANY primary chunk, not this specific one: if
+        # reranking already kept one, nothing is owed.
+        if nearest_primary is not None and not any(
+            document in primary_documents
+            for document in final_documents
+        ):
+            final_documents = [nearest_primary] + [
+                document
+                for document in final_documents
+                if document != nearest_primary
+            ]
+
+            # The least relevant of the previous selection loses its place,
+            # and the rest keep the order the ranker gave them.
+            final_documents = final_documents[:CONTEXT_CHUNKS]
 
         logger.debug(
             "Hybrid search: %d semantic + %d BM25 -> %d after reranking",

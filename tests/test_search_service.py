@@ -322,3 +322,302 @@ def test_duplicate_candidates_do_not_occupy_context_slots(
 
     assert result["documents"] == ["dup", "second", "third"]
     assert len(set(result["documents"])) == search_service.CONTEXT_CHUNKS
+
+
+# ------------------------------------------- the question as asked
+
+# The question that failed in production, verbatim.
+JD_QUESTION = "can you tell me JD company, and the exact JD title"
+
+# A rewrite that has drifted onto the resume. Treated here as the condition to
+# survive, not as a confirmed account of what the production rewriter returned
+# -- the rewritten query is never logged, so that remains a hypothesis.
+DRIFTED_REWRITE = "Ruchika Vispute employer company and job title"
+
+JD_HEADER = "Solumn AI - Delivery Operations Lead - RL Training"
+RESUME_ROLE = "Infosys Springboard - AI Intern (remote)"
+RESUME_SKILLS = "Skills: Python, FastAPI, PostgreSQL"
+RESUME_EDUCATION = "Education: B.E. Computer Engineering"
+
+
+def result_for(pairs, filename):
+    return {
+        "documents": [[text for text, _ in pairs]],
+        "metadatas": [[
+            {
+                "filename": filename,
+                "chunk": index,
+                "parent_id": index,
+                "user_id": 7,
+                "conversation_id": 3,
+            }
+            for index, (text, _) in enumerate(pairs)
+        ]],
+        "distances": [[distance for _, distance in pairs]],
+    }
+
+
+@pytest.fixture
+def drifted(monkeypatch, retrieval_stubs):
+    """Reproduces the production shape: JD question, resume-biased rewrite.
+
+    The question as asked finds the JD header, but at a WORSE distance (0.9)
+    than the three resume chunks the rewrites find (0.2, 0.3, 0.4) -- because
+    distances to different query vectors are not comparable. A plain
+    nearest-three sort would therefore drop the JD header entirely.
+
+    Returns the list of (query, top_k) pairs the store was asked for.
+    """
+    searched = []
+
+    monkeypatch.setattr(
+        search_service,
+        "rewrite_query",
+        lambda query, history=None: DRIFTED_REWRITE,
+    )
+    monkeypatch.setattr(
+        search_service,
+        "generate_multi_queries",
+        lambda query: [query, query + " details", query + " role"],
+    )
+    monkeypatch.setattr(
+        search_service,
+        "generate_hypothetical_document",
+        lambda query: DRIFTED_REWRITE,
+    )
+
+    # The "embedding" is the query itself, so the store can tell them apart.
+    monkeypatch.setattr(
+        search_service, "generate_query_embedding", lambda query: query
+    )
+
+    def store(query_embedding, top_k=None, user_id=None, conversation_id=None):
+        searched.append((query_embedding, top_k))
+
+        if query_embedding == JD_QUESTION:
+            return copy.deepcopy(result_for([(JD_HEADER, 0.9)], "jd.pdf"))
+
+        return copy.deepcopy(
+            result_for(
+                [
+                    (RESUME_ROLE, 0.2),
+                    (RESUME_SKILLS, 0.3),
+                    (RESUME_EDUCATION, 0.4),
+                ],
+                "resume.pdf",
+            )
+        )
+
+    monkeypatch.setattr(search_service, "search_embeddings", store)
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    return searched
+
+
+def test_the_original_question_is_searched_despite_a_drifting_rewrite(drifted):
+    """Every other signal derives from the rewrite; this is the anchor."""
+    search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert JD_QUESTION in [query for query, _ in drifted]
+
+
+def test_the_rewrites_are_still_searched_alongside_it(drifted):
+    """Follow-ups depend on the rewrite; it is added to, not replaced."""
+    search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    queries = [query for query, _ in drifted]
+
+    assert DRIFTED_REWRITE in queries
+    assert len(queries) > 2
+
+
+def test_breadth_is_unchanged_on_every_search_including_the_new_one(drifted):
+    search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert {top_k for _, top_k in drifted} == {
+        search_service.CANDIDATES_PER_QUERY
+    }
+    assert search_service.CANDIDATES_PER_QUERY == 10
+
+
+def test_the_jd_header_reaches_the_context_despite_being_further_away(drifted):
+    """The production failure, end to end.
+
+    Merging, deduplication, ranking and the three-chunk limit must all leave
+    the JD header in place even though three resume chunks are nearer.
+    """
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert len(result["documents"]) == search_service.CONTEXT_CHUNKS
+
+    # The reserved slot comes first, then the two nearest.
+    assert result["documents"][0] == JD_HEADER
+    assert RESUME_ROLE in result["documents"]
+    assert RESUME_SKILLS in result["documents"]
+
+    # The furthest resume chunk loses its place, not the JD header.
+    assert RESUME_EDUCATION not in result["documents"]
+
+    # And it actually reaches the model.
+    assert JD_HEADER in result["prompt"]
+
+
+def test_sources_describe_the_chunks_that_were_sent(drifted):
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    filenames = [metadata["filename"] for metadata in result["metadatas"]]
+
+    assert "jd.pdf" in filenames
+    assert "resume.pdf" in filenames
+
+
+def test_the_reranker_scores_the_question_as_asked(monkeypatch, drifted):
+    """BM25 only adds candidates; the reranker returns a subset, so ranking
+    by the rewrite was a path to discarding a chunk found for the real
+    question."""
+    seen = {}
+
+    def rerank(query=None, documents=None, top_k=None, min_score=None):
+        seen["query"] = query
+
+        return []
+
+    monkeypatch.setattr(search_service, "rerank_documents", rerank)
+
+    search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert seen["query"] == JD_QUESTION
+
+
+def test_an_unchanged_rewrite_does_not_cause_a_duplicate_search(
+    monkeypatch, retrieval_stubs
+):
+    """dict.fromkeys collapses the original into the rewrites when identical."""
+    searched = []
+
+    def store(query_embedding, top_k=None, user_id=None, conversation_id=None):
+        searched.append(query_embedding)
+
+        return copy.deepcopy(candidates([("a", 0.2)]))
+
+    monkeypatch.setattr(
+        search_service, "generate_query_embedding", lambda query: query
+    )
+    monkeypatch.setattr(search_service, "search_embeddings", store)
+    monkeypatch.setattr(search_service, "rerank_documents", lambda **kwargs: [])
+
+    search_service.search_documents(
+        "a question", user_id=7, conversation_id=3
+    )
+
+    # One dense search for the question, one for HyDE -- not three.
+    assert len(searched) == 2
+
+
+def test_the_jd_header_survives_a_reranker_that_excludes_it(
+    monkeypatch, drifted
+):
+    """The gap this closes.
+
+    The reservation used to live inside the `if not final_documents:` fallback,
+    so it only ran when reranking rejected everything. Reranking returns a
+    SUBSET -- when it does produce results, it can exclude the chunk the
+    question as asked found, and the reservation never ran to save it. The
+    cross-encoder is inert on this content in production, so this path is
+    unexercised there; that is the reason to pin it.
+    """
+    monkeypatch.setattr(
+        search_service,
+        "rerank_documents",
+        lambda **kwargs: [RESUME_ROLE, RESUME_SKILLS, RESUME_EDUCATION],
+    )
+
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert JD_HEADER in result["documents"]
+    assert JD_HEADER in result["prompt"]
+    assert len(result["documents"]) == search_service.CONTEXT_CHUNKS
+
+
+def test_the_reranked_order_is_kept_behind_the_reserved_slot(
+    monkeypatch, drifted
+):
+    """Only the least relevant of the ranker's picks loses its place."""
+    monkeypatch.setattr(
+        search_service,
+        "rerank_documents",
+        lambda **kwargs: [RESUME_ROLE, RESUME_SKILLS, RESUME_EDUCATION],
+    )
+
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert result["documents"] == [JD_HEADER, RESUME_ROLE, RESUME_SKILLS]
+    assert RESUME_EDUCATION not in result["documents"]
+
+
+def test_no_slot_is_taken_when_reranking_already_kept_a_primary_chunk(
+    monkeypatch, drifted
+):
+    """Nothing is owed if the ranker's own picks already include one."""
+    monkeypatch.setattr(
+        search_service,
+        "rerank_documents",
+        lambda **kwargs: [RESUME_ROLE, JD_HEADER, RESUME_SKILLS],
+    )
+
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    # Untouched: the ranker's order survives exactly as given.
+    assert result["documents"] == [RESUME_ROLE, JD_HEADER, RESUME_SKILLS]
+
+
+def test_the_reserved_slot_introduces_no_duplicate(monkeypatch, drifted):
+    """A primary chunk already present must not be prepended a second time."""
+    monkeypatch.setattr(
+        search_service,
+        "rerank_documents",
+        lambda **kwargs: [JD_HEADER, RESUME_ROLE, RESUME_SKILLS],
+    )
+
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert result["documents"].count(JD_HEADER) == 1
+    assert len(result["documents"]) == len(set(result["documents"]))
+
+
+def test_metadata_stays_aligned_after_the_reservation(monkeypatch, drifted):
+    """Sources must still describe the chunks that were actually sent."""
+    monkeypatch.setattr(
+        search_service,
+        "rerank_documents",
+        lambda **kwargs: [RESUME_ROLE, RESUME_SKILLS, RESUME_EDUCATION],
+    )
+
+    result = search_service.search_documents(
+        JD_QUESTION, user_id=7, conversation_id=3
+    )
+
+    assert len(result["metadatas"]) == len(result["documents"])
+    assert [
+        metadata["filename"] for metadata in result["metadatas"]
+    ] == ["jd.pdf", "resume.pdf", "resume.pdf"]
