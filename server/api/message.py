@@ -23,4 +23,5 @@ def conversation_messages(
     return get_messages(
         db=db,
         conversation_id=conversation_id,
+        user_id=current_user.id,
     )
