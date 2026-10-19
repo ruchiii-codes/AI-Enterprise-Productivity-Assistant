@@ -179,6 +179,19 @@ class Settings(BaseSettings):
     # rate-limit key.
     TRUSTED_PROXY_COUNT: int = 0
 
+    # -----------------------------
+    # Logging
+    # -----------------------------
+    # The root log level, applied in main.py. This was hardcoded to INFO,
+    # which made every logger.debug call in the retrieval pipeline dead code
+    # in production -- the diagnostics that explain why an answer came from
+    # the wrong document could only ever be read locally.
+    #
+    # DEBUG is for short investigations, not a steady state: those lines log
+    # chunk counts and distances rather than document text, but they are
+    # verbose and reach CloudWatch.
+    LOG_LEVEL: str = "INFO"
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == "production"

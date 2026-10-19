@@ -17,9 +17,33 @@ from server.config import settings
 
 logger = logging.getLogger(__name__)
 
+# A chat turn makes five sequential calls to this client, measured end to end
+# at ~61 s, and CloudFront cuts the response at the origin's Response timeout
+# -- 60 s until it was raised to 120 s, which is the account quota's ceiling.
+# The SDK's own defaults are 600 s with two retries, so one stalled upstream
+# call could hold a request open for half an hour, long after the edge, the
+# browser and the user had all given up.
+#
+# 45 s, not something tighter: the final answer call has been measured at
+# 28.1 s in production, and a timeout below that would abort healthy requests
+# -- trading an intermittent fault for a certain one. This bounds the
+# pathological case and leaves the measured one room.
+#
+# No retries. Five calls share one 120 s budget, so a silent retry of a call
+# that already burned 45 s cannot finish inside it; it can only delay the
+# failure the caller is going to see anyway.
+LLM_TIMEOUT_SECONDS = 45.0
+
+# Caps the worst case rather than the median -- typical answers land well
+# under this. Its value is that an unbounded reply can no longer run the
+# request past the origin timeout on its own.
+LLM_MAX_TOKENS = 1024
+
 client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=settings.OPENROUTER_API_KEY,
+    timeout=LLM_TIMEOUT_SECONDS,
+    max_retries=0,
 )
 
 
@@ -46,6 +70,7 @@ def generate_response(messages, name: str = "llm-call"):
         response = client.chat.completions.create(
             model="openai/gpt-oss-20b",
             messages=messages,
+            max_tokens=LLM_MAX_TOKENS,
             # Asks OpenRouter to return token usage, which Langfuse needs to
             # report token counts and cost. Without it a trace shows the
             # prompt and reply but no spend.

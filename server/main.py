@@ -30,7 +30,7 @@ from server.db.base import engine
 from server.utils.rate_limiter import limiter
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=settings.LOG_LEVEL.upper(),
     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
