@@ -20,6 +20,17 @@ def bm25_search(
     user_id: int | None = None,
     conversation_id: int | None = None,
 ):
+    """Return [(chunk, metadata), ...], highest scoring first.
+
+    Pairs rather than bare chunks. These chunks come from the BM25 index,
+    which is a different list from the semantic candidates, so a caller handed
+    only the text has no way to recover the metadata that belongs to it --
+    looking it up among the semantic results either misses (the chunk is
+    dropped) or, worse, lands on a neighbouring entry and attributes the chunk
+    to the wrong document. The index already holds both; returning them
+    together is what makes that mistake impossible.
+    """
+
     tokenized_query = query.split()
 
     scores = bm25.get_scores(tokenized_query)
@@ -46,4 +57,7 @@ def bm25_search(
         reverse=True,
     )[:top_k]
 
-    return [chunks[index] for index in ranked_indices]
+    return [
+        (chunks[index], metadata[index])
+        for index in ranked_indices
+    ]

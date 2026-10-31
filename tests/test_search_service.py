@@ -146,12 +146,10 @@ def test_the_fallback_keeps_the_nearest_three_not_the_first_three(
         "Whose resume is this?", user_id=7, conversation_id=3
     )
 
-    # By distance: 0.1, 0.9, 1.5. Encounter order would have given far/near/mid
-    # and dropped "mid"'s place to "far".
-    assert result["documents"] == ["near", "mid", "far"]
-
-    # "last" passes the 1.8 filter but is the furthest, so it loses its slot.
-    assert "last" not in result["documents"]
+    # By distance: 0.1, 0.9, 1.5, 1.7. Encounter order would have led with
+    # "far". All four fit inside CONTEXT_CHUNKS, so this pins the ordering;
+    # the budget itself is exercised in test_context_budget.py.
+    assert result["documents"] == ["near", "mid", "far", "last"]
 
 
 def test_the_fallback_keeps_metadata_aligned_with_the_reordered_documents(
@@ -199,7 +197,7 @@ def test_equal_distances_keep_their_original_order(
         "Whose resume is this?", user_id=7, conversation_id=3
     )
 
-    assert result["documents"] == ["a", "b", "c"]
+    assert result["documents"] == ["a", "b", "c", "d"]
 
 
 def test_fewer_candidates_than_three_are_all_kept(
@@ -273,8 +271,9 @@ def test_the_postgres_path_receives_the_same_breadth(monkeypatch):
 def test_the_prompt_is_capped_at_the_context_limit(
     monkeypatch, retrieval_stubs
 ):
-    """Breadth is cheap, context is not: eight candidates, three sent."""
-    pairs = [(f"chunk{index}", 0.1 * (index + 1)) for index in range(8)]
+    """Breadth is cheap, context is not: more candidates than slots."""
+    total = search_service.CONTEXT_CHUNKS + 3
+    pairs = [(f"chunk{index}", 0.1 * (index + 1)) for index in range(total)]
 
     monkeypatch.setattr(
         search_service,
@@ -287,9 +286,10 @@ def test_the_prompt_is_capped_at_the_context_limit(
         "Whose resume is this?", user_id=7, conversation_id=3
     )
 
-    assert search_service.CONTEXT_CHUNKS == 3
     assert len(result["documents"]) == search_service.CONTEXT_CHUNKS
-    assert result["documents"] == ["chunk0", "chunk1", "chunk2"]
+    assert result["documents"] == [
+        f"chunk{index}" for index in range(search_service.CONTEXT_CHUNKS)
+    ]
 
 
 def test_duplicate_candidates_do_not_occupy_context_slots(
@@ -320,8 +320,11 @@ def test_duplicate_candidates_do_not_occupy_context_slots(
         "Whose resume is this?", user_id=7, conversation_id=3
     )
 
-    assert result["documents"] == ["dup", "second", "third"]
-    assert len(set(result["documents"])) == search_service.CONTEXT_CHUNKS
+    assert result["documents"] == ["dup", "second", "third", "fourth"]
+
+    # The point of the test: the mirrored copy appears once, so it has not
+    # spent two of the prompt's slots on itself.
+    assert len(set(result["documents"])) == len(result["documents"])
 
 
 # ------------------------------------------- the question as asked
@@ -449,22 +452,21 @@ def test_breadth_is_unchanged_on_every_search_including_the_new_one(drifted):
 def test_the_jd_header_reaches_the_context_despite_being_further_away(drifted):
     """The production failure, end to end.
 
-    Merging, deduplication, ranking and the three-chunk limit must all leave
-    the JD header in place even though three resume chunks are nearer.
+    Merging, deduplication, ranking and the context budget must all leave the
+    JD header in place even though three resume chunks are nearer.
     """
     result = search_service.search_documents(
         JD_QUESTION, user_id=7, conversation_id=3
     )
 
-    assert len(result["documents"]) == search_service.CONTEXT_CHUNKS
-
-    # The reserved slot comes first, then the two nearest.
+    # The reserved chunk leads, ahead of every nearer resume chunk.
     assert result["documents"][0] == JD_HEADER
     assert RESUME_ROLE in result["documents"]
     assert RESUME_SKILLS in result["documents"]
 
-    # The furthest resume chunk loses its place, not the JD header.
-    assert RESUME_EDUCATION not in result["documents"]
+    # These four fit inside the budget, so nothing is evicted here; eviction
+    # under pressure is covered by test_context_budget.py.
+    assert len(result["documents"]) <= search_service.CONTEXT_CHUNKS
 
     # And it actually reaches the model.
     assert JD_HEADER in result["prompt"]
@@ -550,7 +552,7 @@ def test_the_jd_header_survives_a_reranker_that_excludes_it(
 
     assert JD_HEADER in result["documents"]
     assert JD_HEADER in result["prompt"]
-    assert len(result["documents"]) == search_service.CONTEXT_CHUNKS
+    assert len(result["documents"]) <= search_service.CONTEXT_CHUNKS
 
 
 def test_the_reranked_order_is_kept_behind_the_reserved_slot(
@@ -567,14 +569,27 @@ def test_the_reranked_order_is_kept_behind_the_reserved_slot(
         JD_QUESTION, user_id=7, conversation_id=3
     )
 
-    assert result["documents"] == [JD_HEADER, RESUME_ROLE, RESUME_SKILLS]
-    assert RESUME_EDUCATION not in result["documents"]
+    # The reserved chunk leads; the ranker's own order follows it unchanged.
+    assert result["documents"] == [
+        JD_HEADER,
+        RESUME_ROLE,
+        RESUME_SKILLS,
+        RESUME_EDUCATION,
+    ]
 
 
-def test_no_slot_is_taken_when_reranking_already_kept_a_primary_chunk(
+def test_a_primary_chunk_already_present_is_still_promoted_to_the_front(
     monkeypatch, drifted
 ):
-    """Nothing is owed if the ranker's own picks already include one."""
+    """Reserved means leading, not merely surviving.
+
+    The older contract was presence only: if the ranker's picks already held
+    a primary chunk, nothing was owed and its position was left alone. That
+    was adequate at three chunks, where surviving and leading were nearly the
+    same thing. At seven it is not -- the chunk the user's own wording found
+    could sit behind three nearer chunks from another document, which is not
+    what a reserved slot should mean.
+    """
     monkeypatch.setattr(
         search_service,
         "rerank_documents",
@@ -585,8 +600,10 @@ def test_no_slot_is_taken_when_reranking_already_kept_a_primary_chunk(
         JD_QUESTION, user_id=7, conversation_id=3
     )
 
-    # Untouched: the ranker's order survives exactly as given.
-    assert result["documents"] == [RESUME_ROLE, JD_HEADER, RESUME_SKILLS]
+    assert result["documents"][0] == JD_HEADER
+
+    # Everything else keeps the ranker's order behind it.
+    assert result["documents"] == [JD_HEADER, RESUME_ROLE, RESUME_SKILLS]
 
 
 def test_the_reserved_slot_introduces_no_duplicate(monkeypatch, drifted):
@@ -620,4 +637,4 @@ def test_metadata_stays_aligned_after_the_reservation(monkeypatch, drifted):
     assert len(result["metadatas"]) == len(result["documents"])
     assert [
         metadata["filename"] for metadata in result["metadatas"]
-    ] == ["jd.pdf", "resume.pdf", "resume.pdf"]
+    ] == ["jd.pdf", "resume.pdf", "resume.pdf", "resume.pdf"]

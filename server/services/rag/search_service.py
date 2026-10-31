@@ -33,12 +33,26 @@ logger = logging.getLogger(__name__)
 # has already been lost. Ten leaves room for that.
 CANDIDATES_PER_QUERY = 10
 
-# How many reach the prompt. Deliberately unchanged at three: this is what
-# drives the answer call's size and latency, and a successful chat turn has
-# been measured at 61 s against a ~60 s origin timeout. Widening retrieval
-# above costs one larger SQL result per search; widening this would cost
-# generation time on every request.
-CONTEXT_CHUNKS = 3
+# How many reach the prompt.
+#
+# Was three, justified by a 61 s chat turn against a ~60 s origin timeout.
+# That constraint is gone: nginx's proxy_read_timeout and CloudFront's origin
+# Response timeout are both 120 s now, and a seven-chunk turn was measured in
+# production at 22.4 s.
+#
+# Three was also actively wrong for a conversation holding more than one
+# document. A resume and a job description between them produce candidates
+# that all pass the distance filter, and three slots cannot hold enough of
+# either -- "What is the candidate's name?" failed because the resume header
+# did not survive the cut, while the same question answered correctly when a
+# restart left BM25 unbuilt and all seven candidates reached the prompt.
+#
+# That is the bug this value fixes, and it is worth being explicit about why
+# it was hidden: the two branches below did not enforce the same budget. The
+# BM25 branch reranked to CONTEXT_CHUNKS; the semantic-only branch truncated
+# nothing and sent everything that passed the filter. The correct answers in
+# production came from the branch that ignored this constant.
+CONTEXT_CHUNKS = 7
 
 
 def _search(
@@ -88,6 +102,54 @@ def _search(
         user_id=user_id,
         conversation_id=conversation_id,
     )
+
+
+def _group_by_document(documents, metadatas):
+    """Turn per-chunk context into per-document blocks the model can cite.
+
+    Returns the blocks the prompt renders and a map from each label back to
+    one metadata entry for that document, which is what the chat service
+    reports as a source once the model says which labels it used.
+
+    Grouped by filename because that is what a citation means to the reader
+    and what the UI deduplicates on anyway. Chunks of the same document are
+    joined in the order they were selected, so the nearest match leads.
+
+    A chunk whose metadata carries no filename is kept in the context -- it
+    is still evidence -- under a stable placeholder, so it can be cited
+    rather than silently becoming uncitable.
+    """
+
+    blocks = {}
+
+    for document, metadata in zip(documents, metadatas):
+        filename = (metadata or {}).get("filename") or "Untitled document"
+
+        if filename not in blocks:
+            blocks[filename] = {
+                "id": f"S{len(blocks) + 1}",
+                "filename": filename,
+                "chunks": [],
+                "metadata": metadata,
+            }
+
+        blocks[filename]["chunks"].append(document)
+
+    sources = [
+        {
+            "id": block["id"],
+            "filename": block["filename"],
+            "text": "\n\n---\n\n".join(block["chunks"]),
+        }
+        for block in blocks.values()
+    ]
+
+    source_map = {
+        block["id"]: block["metadata"]
+        for block in blocks.values()
+    }
+
+    return sources, source_map
 
 
 def search_documents(
@@ -221,6 +283,7 @@ def search_documents(
             "documents": [],
             "metadatas": [],
             "distances": [],
+            "source_map": {},
         }
 
     # Candidates ordered by distance, and the nearest one the question as
@@ -243,6 +306,11 @@ def search_documents(
     # Default (semantic only)
     final_documents = filtered_documents
 
+    # Metadata for chunks the BM25 index contributed. Those chunks are not
+    # among the semantic candidates, so this is the only place their metadata
+    # can come from -- see the mapping built after the branch.
+    bm25_metadata = {}
+
     # Hybrid Search
     if bm25_store.bm25_index is not None:
 
@@ -256,8 +324,20 @@ def search_documents(
             conversation_id=conversation_id,
         )
 
+        # (chunk, metadata) pairs. Unzipped here so that the text can join the
+        # candidate pool while the metadata is kept, rather than being
+        # recovered later by looking the text up among the semantic results --
+        # which is exactly how a BM25 chunk ended up labelled with another
+        # document's filename.
+        bm25_documents = [chunk for chunk, _ in bm25_results]
+
+        bm25_metadata = {
+            chunk: metadata
+            for chunk, metadata in bm25_results
+        }
+
         hybrid_documents = list(
-            dict.fromkeys(filtered_documents + bm25_results)
+            dict.fromkeys(filtered_documents + bm25_documents)
         )
 
         # Scored against the question as asked, not the rewrite. BM25 above
@@ -300,37 +380,6 @@ def search_documents(
                 for index in by_distance[:CONTEXT_CHUNKS]
             ]
 
-        # One slot for the question as asked, whichever path chose the rest.
-        #
-        # Outside the fallback deliberately. Reranking returns a SUBSET, so
-        # when it does produce results it can exclude the chunk the user's own
-        # wording found -- and a reservation that only ran when reranking came
-        # back empty would not save it. The cross-encoder is inert on this
-        # content today, which is why that path needs a test rather than
-        # trust.
-        #
-        # The distances behind these candidates are not comparable with one
-        # another: each was measured to a different query vector, so a chunk
-        # at 0.9 from the real question and one at 0.4 from a rewrite are not
-        # on the same scale. That is how a job-description header lost its
-        # place to resume chunks.
-        #
-        # The check is for ANY primary chunk, not this specific one: if
-        # reranking already kept one, nothing is owed.
-        if nearest_primary is not None and not any(
-            document in primary_documents
-            for document in final_documents
-        ):
-            final_documents = [nearest_primary] + [
-                document
-                for document in final_documents
-                if document != nearest_primary
-            ]
-
-            # The least relevant of the previous selection loses its place,
-            # and the rest keep the order the ranker gave them.
-            final_documents = final_documents[:CONTEXT_CHUNKS]
-
         logger.debug(
             "Hybrid search: %d semantic + %d BM25 -> %d after reranking",
             len(filtered_documents),
@@ -338,30 +387,90 @@ def search_documents(
             len(final_documents),
         )
 
-        # Keep metadata aligned with the final reranked documents
-        metadata_by_document = {
+    else:
+        # The same budget the BM25 branch enforces. This branch used to send
+        # every chunk that passed the distance filter, so the context size
+        # depended on whether a BM25 index happened to exist -- which depends
+        # on whether anyone has uploaded a document since the last restart,
+        # because the index lives in module globals. Identical questions got
+        # different amounts of context for reasons no one could see.
+        #
+        # Taken by distance rather than in encounter order, matching the
+        # reranking fallback above: these lists are built in dict-insertion
+        # order across several searches, so slicing them directly would keep
+        # whichever chunks happened to come back first.
+        final_documents = [
+            filtered_documents[index]
+            for index in by_distance[:CONTEXT_CHUNKS]
+        ]
+
+        # Nothing was reranked on this branch -- the message here previously
+        # said "AFTER RERANKING", which was the opposite of what happened.
+        logger.debug(
+            "Semantic-only search: %d of %d chunks, BM25 index not built",
+            len(final_documents),
+            len(filtered_documents),
+        )
+
+    # One slot for the question as asked, whichever branch chose the rest.
+    #
+    # Applied to both branches, not just the reranked one. The semantic-only
+    # branch orders purely by distance, and those distances are NOT comparable
+    # with one another: each was measured against a different query vector, so
+    # a chunk at 0.9 from the real question and one at 0.4 from a rewrite sit
+    # on different scales. That is how a job-description header lost its place
+    # to resume chunks, and it happens on this branch too.
+    #
+    # Promoted whether or not it already survived, rather than only when no
+    # primary chunk is present. Presence alone was the old guarantee, and it
+    # held once the budget grew to seven -- but then the header sat behind
+    # three nearer resume chunks, which is not what "reserved" should mean.
+    # Leading the context is the point: it is the chunk the user's own wording
+    # found, and the one the model should read first.
+    #
+    # Within the budget, never beyond it. Promotion reorders and then
+    # truncates, so the least relevant of the previous selection loses its
+    # place and the rest keep the order the ranker or the distance sort gave
+    # them. The context never grows past CONTEXT_CHUNKS.
+    if nearest_primary is not None:
+        final_documents = [nearest_primary] + [
+            document
+            for document in final_documents
+            if document != nearest_primary
+        ]
+
+        final_documents = final_documents[:CONTEXT_CHUNKS]
+
+    # Metadata follows the documents, for both branches. Candidates were
+    # deduplicated on text upstream, so this mapping is unambiguous.
+    #
+    # BM25 contributions are registered first and the semantic ones overwrite
+    # them: a chunk both paths found is described more fully by the semantic
+    # entry, which carries the filename. The BM25 index stores only user and
+    # conversation ids.
+    metadata_by_document = dict(bm25_metadata)
+
+    metadata_by_document.update(
+        {
             document: metadata
             for document, metadata in zip(
                 filtered_documents,
                 filtered_metadatas,
             )
         }
+    )
 
-        final_metadatas = [
-            metadata_by_document[document]
-            for document in final_documents
-            if document in metadata_by_document
-        ]
-
-    else:
-        final_metadatas = filtered_metadatas
-
-        # Nothing was reranked on this branch -- the message here previously
-        # said "AFTER RERANKING", which was the opposite of what happened.
-        logger.debug(
-            "Semantic-only search: %d chunks, BM25 index not built",
-            len(final_documents),
-        )
+    # `.get` with a default, never a filter. Dropping unmatched entries made
+    # this list shorter than `final_documents`, and the two are zipped
+    # together downstream to label the context -- so a single missing entry
+    # shifted every chunk after it onto the wrong document's citation and
+    # silently discarded the last one. An empty dict keeps the lists the same
+    # length, which is the invariant everything downstream relies on; the
+    # chunk is then grouped as untitled rather than mislabelled.
+    final_metadatas = [
+        metadata_by_document.get(document, {})
+        for document in final_documents
+    ]
 
     # Use the actual retrieved documents as context.
     # Do not rewrite/compress them with an LLM here,
@@ -376,6 +485,7 @@ def search_documents(
             "documents": [],
             "metadatas": [],
             "distances": [],
+            "source_map": {},
         }
 
     logger.debug(
@@ -384,12 +494,20 @@ def search_documents(
         len(retrieved_context),
     )
 
+    sources, source_map = _group_by_document(final_documents, final_metadatas)
+
+    logger.debug(
+        "Context spans %d distinct document(s)",
+        len(sources),
+    )
+
     prompt = build_prompt(
         query,
-        [retrieved_context],
+        sources,
     )
 
     return {
+        "source_map": source_map,
         "prompt": prompt,
         "documents": final_documents,
         "metadatas": final_metadatas,

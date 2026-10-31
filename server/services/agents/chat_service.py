@@ -32,6 +32,10 @@ from server.services.providers.llm_service import (
     format_tool_response,
     generate_response,
 )
+from server.services.rag.prompt_service import (
+    NOT_FOUND_RESPONSE,
+    parse_declared_sources,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,66 @@ RETRIEVAL_SYSTEM_PROMPT = (
     "Do not claim the answer is missing when relevant information "
     "is present. Do not use outside knowledge."
 )
+
+
+def _attribute_sources(answer: str, results):
+    """Strip the model's source declaration and resolve it to citations.
+
+    Returns (answer, sources). The answer always comes back without the
+    trailing SOURCES line, whether or not the declaration was usable -- the
+    user should never see the bookkeeping.
+
+    The fallback is the whole point of this function. Attribution is a request
+    made of a model, and a model can ignore it, mangle it, or name a document
+    that was never in the context. In every one of those cases this returns
+    the full retrieved list, exactly as before attribution existed. The
+    feature can make citations more precise; it is not allowed to make them
+    worse, so there is no path here that returns fewer sources than the old
+    behaviour on a failure.
+    """
+
+    retrieved = results.get("metadatas") or [] if results else []
+    source_map = results.get("source_map") or {} if results else {}
+
+    answer, declared = parse_declared_sources(answer, source_map.keys())
+
+    # A refusal cites nothing. Retrieval may well have succeeded -- chunks
+    # were found, filtered and placed in the prompt -- but the model then
+    # reported that the context could not answer the question, and listing a
+    # document under that sentence reads as "the answer came from this",
+    # which is the opposite of what happened.
+    #
+    # Compared exactly rather than by substring: an answer that quotes the
+    # phrase while going on to answer the question is a real answer and keeps
+    # its citations.
+    if answer.strip() == NOT_FOUND_RESPONSE:
+        return answer, []
+
+    if declared is None:
+        logger.debug(
+            "No usable source declaration; citing all %d retrieved chunk(s)",
+            len(retrieved),
+        )
+        return answer, retrieved
+
+    attributed = [
+        source_map[identifier]
+        for identifier in declared
+        if source_map.get(identifier) is not None
+    ]
+
+    # Validated identifiers that resolve to nothing usable. Falling back
+    # rather than returning an empty list, for the same reason as above.
+    if not attributed:
+        return answer, retrieved
+
+    logger.debug(
+        "Model cited %d of %d document(s) in context",
+        len(attributed),
+        len(source_map),
+    )
+
+    return answer, attributed
 
 
 @observe(name="chat-turn")
@@ -177,6 +241,7 @@ def _handle_chat(
             prompt = result["prompt"]
             results = {
                 "metadatas": result["metadatas"],
+                "source_map": result.get("source_map") or {},
             }
 
         # Tool & Summarization
@@ -227,6 +292,7 @@ def _handle_chat(
 
         results = {
             "metadatas": [],
+            "source_map": {},
         }
 
     # Build messages for the LLM
@@ -266,12 +332,14 @@ def _handle_chat(
     try:
         answer = generate_response(messages, name="answer")
 
+        answer, sources = _attribute_sources(answer, results)
+
         add_message(
             db=db,
             conversation_id=chat_request.conversation_id,
             role="assistant",
             content=answer,
-            sources=results["metadatas"],
+            sources=sources,
         )
 
         # Set conversation title from the first user message
@@ -308,5 +376,5 @@ def _handle_chat(
 
     return {
         "answer": answer,
-        "sources": results["metadatas"] if results else []
+        "sources": sources,
     }
