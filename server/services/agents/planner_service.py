@@ -78,11 +78,26 @@ def plan_route(
             route = Route.DIRECT_LLM
 
         else:
-            logger.warning(
-                "Unknown route returned by classifier: %s",
-                route_value,
+            # Unreachable while classify_query validates the route against
+            # the same four values mapped above -- it raises before returning
+            # anything this branch could see. Kept document-aware anyway,
+            # because it is the one remaining path to DIRECT_LLM that does
+            # not pass through the fallback below, and a silent bypass of
+            # retrieval is exactly the failure that cost this project a
+            # production incident.
+            route = (
+                Route.RETRIEVAL
+                if has_uploaded_documents
+                else Route.DIRECT_LLM
             )
-            route = Route.DIRECT_LLM
+
+            logger.warning(
+                "Unknown route returned by classifier: %s. Using %s "
+                "(uploaded documents: %s)",
+                route_value,
+                route.value,
+                has_uploaded_documents,
+            )
 
         intent = result.get("intent")
 
@@ -106,14 +121,40 @@ def plan_route(
         }
 
     except Exception as e:
+        # What to fall back TO depends on whether the user has documents.
+        #
+        # DIRECT_LLM unconditionally was the wrong default and it failed
+        # silently, which is what made it dangerous. Routing failed, retrieval
+        # never ran, and the model answered from its own knowledge while two
+        # uploaded documents sat unread -- HTTP 200, plausible prose, no
+        # sources, nothing to tell the user their documents had been ignored.
+        # The classifier returning empty content is intermittent, so this
+        # presented as an assistant that occasionally forgot what it had been
+        # given.
+        #
+        # With documents present, searching them is the safe failure: the
+        # worst case is an unnecessary retrieval, and a question that really
+        # was general still gets an answer grounded in whatever was uploaded,
+        # or an honest "not found". Answering from general knowledge is the
+        # unsafe failure, because it is indistinguishable from working.
+        fallback = (
+            Route.RETRIEVAL if has_uploaded_documents else Route.DIRECT_LLM
+        )
+
+        # At exception level: this is the only signal that a turn bypassed
+        # the classifier, and the route it chose decides whether the answer
+        # is grounded.
         logger.exception(
-            "Intelligent routing failed. Falling back to DIRECT_LLM: %s",
+            "Intelligent routing failed. Falling back to %s "
+            "(uploaded documents: %s): %s",
+            fallback.value,
+            has_uploaded_documents,
             e,
         )
 
         return {
-            "route": Route.DIRECT_LLM,
+            "route": fallback,
             "tool": None,
-            "intent": None,
+            "intent": "search_knowledge" if has_uploaded_documents else None,
             "parameters": {},
         }

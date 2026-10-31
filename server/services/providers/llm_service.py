@@ -39,6 +39,24 @@ LLM_TIMEOUT_SECONDS = 45.0
 # request past the origin timeout on its own.
 LLM_MAX_TOKENS = 1024
 
+# The planner emits one small JSON object, so this is generous against the
+# output -- but output is not what it has to cover. gpt-oss-20b is a
+# reasoning model and this budget counts the chain of thought as well, so a
+# cap set close to the size of the JSON would starve the content field and
+# produce exactly the empty reply the guard below reports. 512 leaves room to
+# think and still bounds a call that sits on the critical path of every chat
+# turn.
+PLANNER_MAX_TOKENS = 512
+
+
+class EmptyPlannerResponse(ValueError):
+    """The planner call succeeded but carried no content to route on.
+
+    Distinct from a malformed reply. The planner's caller falls back when
+    routing fails, and what it should fall back TO depends on this
+    distinction being visible rather than buried in a JSON parse error.
+    """
+
 client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=settings.OPENROUTER_API_KEY,
@@ -833,13 +851,37 @@ Return:
         model="openai/gpt-oss-20b",
         messages=messages,
         temperature=0,
+        # Its own cap. This call does not go through generate_response, so the
+        # limit set there never applied to it. A routing decision is a dozen
+        # tokens of JSON; the budget exists to stop the model spending the
+        # whole allowance reasoning and returning nothing, which is the
+        # failure this guard below reports.
+        max_tokens=PLANNER_MAX_TOKENS,
         extra_body={"usage": {"include": True}},
         name="planner",
     )
 
-    content = response.choices[0].message.content.strip()
+    content = response.choices[0].message.content
 
-    result = json.loads(content)
+    # gpt-oss-20b is a reasoning model: it returns its chain of thought in a
+    # separate field, and a reply that spends its budget there arrives as
+    # HTTP 200 with content None or "". generate_response was taught to
+    # coerce that in v11, but this function makes its own API call and was
+    # left behind -- so `.strip()` raised AttributeError on None, and
+    # json.loads("") raised "Expecting value: line 1 column 1 (char 0)".
+    #
+    # Raised as a named error rather than parsed, because the caller's
+    # fallback behaviour depends on knowing WHY planning failed, and because
+    # a JSONDecodeError in the logs sent one diagnosis down the wrong path
+    # entirely: it reads like a malformed reply, not an absent one.
+    if not content or not content.strip():
+        logger.warning("Planner returned empty content (no routing decision)")
+
+        raise EmptyPlannerResponse(
+            "The planner returned no content to route on."
+        )
+
+    result = json.loads(content.strip())
     # The parameters can hold an email recipient, subject and body, calendar
     # event text, or mail search terms -- the user's content, and in the case
     # of a recipient, someone else's address. Only the routing decision and

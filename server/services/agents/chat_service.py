@@ -214,13 +214,45 @@ def _handle_chat(
     # -----------------------------
     if route != Route.DIRECT_LLM:
 
-        result = execute(
-            plan=plan,
-            question=chat_request.question,
-            history=history,
-            user_id=current_user.id,
-            conversation_id=chat_request.conversation_id,
-        )
+        try:
+            result = execute(
+                plan=plan,
+                question=chat_request.question,
+                history=history,
+                user_id=current_user.id,
+                conversation_id=chat_request.conversation_id,
+            )
+
+        # A failure here must not become a general-knowledge answer.
+        #
+        # There is no such fallback in this function today, and this guard is
+        # here to keep it that way: the route is already decided, so an
+        # escaping error would otherwise surface as a bare 500 and the
+        # obvious-looking repair would be to answer without the documents.
+        # That is precisely the failure mode the planner fallback above was
+        # just fixed to prevent, and it would be a shame to reintroduce it one
+        # layer down. Better a clear error the user can act on than an answer
+        # that looks fine and ignored their documents.
+        except HTTPException:
+            raise
+
+        except Exception:
+            logger.exception("Orchestrator failed for route=%s", route.value)
+
+            # Worded for the route that actually failed. This guard covers
+            # every non-direct route, so a Gmail or Calendar fault would
+            # otherwise tell the user that document search was unavailable --
+            # describing a feature they had not asked about.
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Unable to search your documents right now. "
+                    "Please try again."
+                    if route == Route.RETRIEVAL
+                    else "Unable to complete that request right now. "
+                    "Please try again."
+                ),
+            )
 
         logger.info(
             "RETRIEVAL RESULT: prompt_is_none=%s, prompt_type=%s, keys=%s",
