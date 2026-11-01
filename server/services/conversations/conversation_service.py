@@ -1,7 +1,14 @@
+import logging
+
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from server.db.models import Conversation
+from server.services.providers import s3_service
+from server.services.rag import chroma_service, pgvector_service
 from server.utils.time_utils import utcnow
+
+logger = logging.getLogger(__name__)
 
 
 def create_conversation(
@@ -127,8 +134,74 @@ def delete_conversation(
     if conversation is None:
         return None
 
-    db.delete(conversation)
-    db.commit()
+    # Collected BEFORE anything is deleted. The cascade removes the Document
+    # rows along with the conversation, and with them the only record of
+    # which objects in S3 belonged to it.
+    s3_keys = [
+        document.s3_key
+        for document in conversation.documents
+        if document.s3_key
+    ]
+
+    # Chunks first, conversation second, one transaction.
+    #
+    # Order matters even inside a transaction, because the chunks are found
+    # BY conversation_id: were the conversation row to go first, anything
+    # that then failed would leave rows nothing can locate again. Both
+    # statements are in the same session, so they commit together or not at
+    # all.
+    try:
+        pgvector_service.delete_embeddings(
+            db,
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
+
+        db.delete(conversation)
+        db.commit()
+
+    except SQLAlchemyError:
+        # Nothing has been removed from Chroma or S3 yet, so a rollback here
+        # returns the conversation to exactly the state it was in.
+        db.rollback()
+
+        logger.exception(
+            "Failed to delete conversation %s; rolled back",
+            conversation_id,
+        )
+
+        raise
+
+    # Past this point the deletion HAS happened. The conversation is gone and
+    # the user cannot reach any of it. What follows is cleanup of two stores
+    # that cannot join the transaction above, and a failure in either is a
+    # remnant to sweep -- not a reason to tell the user their deletion failed,
+    # and not something to retry by undoing a commit that already succeeded.
+    try:
+        chroma_service.delete_embeddings(
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
+
+    except Exception:
+        logger.exception(
+            "Conversation %s deleted, but its Chroma chunks remain",
+            conversation_id,
+        )
+
+    for key in s3_keys:
+        try:
+            s3_service.delete_object(key)
+
+        # Logged with the key so the object can be found and removed later.
+        # Deleting an absent object is not an error in S3, so reaching here
+        # means something else went wrong.
+        except Exception:
+            logger.exception(
+                "Conversation %s deleted, but S3 object %s remains",
+                conversation_id,
+                key,
+            )
 
     return True
 

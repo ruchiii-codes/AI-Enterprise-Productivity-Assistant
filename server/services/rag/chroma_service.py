@@ -174,3 +174,31 @@ def get_parent_documents(results):
         results["distances"][0] = parent_distances
 
     return results
+
+
+def delete_embeddings(conversation_id: int, user_id: int) -> None:
+    """Remove every chunk belonging to one conversation.
+
+    The filter mirrors search_embeddings exactly -- the same two metadata
+    fields, the same `$and` shape -- because a delete that matched differently
+    from the search would remove a different set of rows than the one the
+    user can see.
+
+    Chroma is not part of the caller's database transaction, so this runs
+    after that transaction has committed. The Postgres rows are the record
+    that matters; anything left here is a remnant to sweep, not a failure
+    that should undo a deletion the user already asked for.
+    """
+    collection.delete(
+        where={
+            "$and": [
+                {"user_id": user_id},
+                {"conversation_id": conversation_id},
+            ]
+        }
+    )
+
+    logger.info(
+        "Deleted Chroma chunks for conversation %s",
+        conversation_id,
+    )

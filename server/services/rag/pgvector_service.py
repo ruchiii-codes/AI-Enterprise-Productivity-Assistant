@@ -205,3 +205,45 @@ def search_embeddings(
         ],
         "distances": [[row.distance for row in rows]],
     }
+
+
+def delete_embeddings(db, conversation_id: int, user_id: int) -> int:
+    """Remove every chunk belonging to one conversation. Returns the count.
+
+    Takes the caller's Session rather than opening its own connection, which
+    is the whole point: this runs inside the transaction that deletes the
+    conversation row, so the chunks and the conversation go together or
+    neither goes. A separate connection would commit independently and could
+    leave one without the other.
+
+    Deliberately does NOT commit. The caller owns the transaction.
+
+    `user_id` is redundant -- conversation_id already identifies the owner's
+    rows -- and is bound anyway, so that a wrong conversation_id deletes
+    nothing rather than another user's chunks.
+    """
+    if not is_available():
+        return 0
+
+    statement = text(
+        f"""
+        DELETE FROM {_TABLE}
+        WHERE conversation_id = :conversation_id
+          AND user_id = :user_id
+        """
+    )
+
+    result = db.execute(
+        statement,
+        {"conversation_id": conversation_id, "user_id": user_id},
+    )
+
+    deleted = result.rowcount or 0
+
+    logger.info(
+        "Deleting %d chunk(s) for conversation %s",
+        deleted,
+        conversation_id,
+    )
+
+    return deleted
