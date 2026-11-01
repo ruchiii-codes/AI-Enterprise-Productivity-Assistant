@@ -194,6 +194,47 @@ Add the required API keys, OAuth credentials, email configuration, and JWT setti
 
 ---
 
+## Known Limitations
+
+Measured against the deployed system rather than the design, and listed here
+because knowing where a system is weak is part of running it.
+
+**Hybrid retrieval is semantic-only in practice.** The BM25 index is built in
+process memory at upload time, so it is lost on every restart and replaced —
+not extended — by each new upload. Retrieval therefore runs on embeddings
+alone unless a document was uploaded since the container last started.
+Reranking is also inert on this content: the cross-encoder returns unbounded
+logits measured between −11.5 and −11.0 against a 0.1 floor.
+
+**Source attribution is best-effort.** The model is asked to declare which
+documents it used, and the declaration is validated against the retrieved
+context. When it omits or mangles that declaration — which happens more often
+on long, multi-part questions — the system falls back to citing everything
+retrieved. It never drops a correct citation, but it does sometimes list a
+document the answer did not rely on.
+
+**Routing is corrected deterministically, not trusted.** The planner is an
+LLM and has been observed returning `direct_llm` for document questions
+despite being told documents were present. When documents exist, retrieval
+now runs regardless, and the turn answers generally only if that search finds
+nothing. The cost is roughly 15–20 seconds added to general questions asked
+in a conversation that holds documents.
+
+**Latency.** A document-grounded turn makes five sequential LLM calls and
+typically completes in 15–30 seconds. Multi-query expansion and HyDE are
+independent and could run concurrently; they do not.
+
+**Retrieval tuning is corpus-specific.** The distance cutoff (1.8) and the
+seven-chunk context budget were tuned against the evaluation set in
+`data/evaluation_questions.json`. A different corpus would need them
+re-measured.
+
+**Single-instance assumptions.** Rate limiting keeps its counters in process
+memory unless `REDIS_URL` is set, so configured limits multiply by the number
+of workers and instances.
+
+---
+
 ## Documentation
 
 | Document | Description |
