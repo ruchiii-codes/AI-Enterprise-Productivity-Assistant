@@ -37,15 +37,23 @@ COPY alembic ./alembic
 COPY alembic.ini .
 COPY data/evaluation_questions.json data/agent_evaluation_questions.json ./data/
 
-# Seed copy of the vector store, deliberately OUTSIDE /app/data: that path is
-# a volume, and a volume inherits image content only when it happens to be
-# empty -- an existing one masks it silently. docker-entrypoint.sh copies this
-# into place only when the store is empty, so documents uploaded in production
-# are not reverted to the image's snapshot on every restart.
+# No vector store is baked into the image.
 #
-# Without the store, every retrieval returns nothing and the assistant reports
-# it cannot find the documents, even though the rows exist in Postgres.
-COPY data/chroma_db ./seed/chroma_db
+# A seed copy of data/chroma_db used to be shipped here, which had two costs.
+# That directory is not tracked by git, so the image could only be built on
+# the one machine that happened to hold it -- a fresh clone could not produce
+# a deployable artifact. And it contains real uploaded document text and
+# embeddings, so tracking it to fix that would have published user content in
+# a public repository.
+#
+# Neither cost bought anything once VECTOR_STORE=pgvector: embeddings are
+# read from RDS, which is also the only copy that survives a restart, because
+# /app/data is a volume that every deployment resets.
+#
+# The dependency this makes explicit: with VECTOR_STORE unset, retrieval has
+# no Chroma data to read on a fresh container. That was already true -- the
+# volume reset discarded the seed's usefulness on the first upload -- it is
+# simply no longer disguised by a stale snapshot.
 
 COPY docker-entrypoint.sh .
 
