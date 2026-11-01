@@ -52,7 +52,7 @@ def test_two_documents_sharing_a_chunk_index_both_survive():
         "metadatas": [[
             {
                 "parent_id": 0,
-                "parent": "Ruchika Vispute, software engineer",
+                "parent": "Alex Morgan, software engineer",
                 "filename": "resume.pdf",
             },
             {
@@ -67,7 +67,7 @@ def test_two_documents_sharing_a_chunk_index_both_survive():
     result = get_parent_documents(results)
 
     assert result["documents"][0] == [
-        "Ruchika Vispute, software engineer",
+        "Alex Morgan, software engineer",
         "Quarterly revenue was 4.7 million rupees",
     ]
     assert result["distances"][0] == [0.41, 0.52]

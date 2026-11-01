@@ -19,7 +19,7 @@ from server.services.rag.prompt_service import (
 )
 from server.services.rag.search_service import _group_by_document
 
-RESUME = {"filename": "Ruchika_Vispute_AI_Engineer.pdf", "chunk": 0}
+RESUME = {"filename": "Alex_Morgan_AI_Engineer.pdf", "chunk": 0}
 JD = {"filename": "JD_Delivery_Operations_Lead.pdf", "chunk": 0}
 
 
@@ -70,11 +70,11 @@ def test_chunk_without_a_filename_is_still_citable():
 def test_resume_only_answer_cites_only_the_resume():
     """The reported bug: both PDFs shown for a resume-only answer."""
     answer, sources = _attribute_sources(
-        "Ruchika Vispute is an AI Engineer.\nSOURCES: S1",
+        "Alex Morgan is an AI Engineer.\nSOURCES: S1",
         results_for(RESUME, JD),
     )
 
-    assert answer == "Ruchika Vispute is an AI Engineer."
+    assert answer == "Alex Morgan is an AI Engineer."
     assert [source["filename"] for source in sources] == [RESUME["filename"]]
 
 

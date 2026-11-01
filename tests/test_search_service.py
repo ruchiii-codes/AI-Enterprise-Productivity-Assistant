@@ -335,7 +335,7 @@ JD_QUESTION = "can you tell me JD company, and the exact JD title"
 # A rewrite that has drifted onto the resume. Treated here as the condition to
 # survive, not as a confirmed account of what the production rewriter returned
 # -- the rewritten query is never logged, so that remains a hypothesis.
-DRIFTED_REWRITE = "Ruchika Vispute employer company and job title"
+DRIFTED_REWRITE = "Alex Morgan employer company and job title"
 
 JD_HEADER = "Solumn AI - Delivery Operations Lead - RL Training"
 RESUME_ROLE = "Infosys Springboard - AI Intern (remote)"

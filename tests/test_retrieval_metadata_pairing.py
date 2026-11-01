@@ -28,7 +28,7 @@ from server.services.rag.bm25_service import bm25_search
 
 QUESTION = "what does the candidate do"
 
-RESUME_CHUNK = "RUCHIKA VISPUTE - AI Engineer"
+RESUME_CHUNK = "ALEX MORGAN - AI Engineer"
 RESUME_SECOND = "Skills: Python, FastAPI, PostgreSQL"
 JD_CHUNK = "Solumn AI - Delivery Operations Lead"
 

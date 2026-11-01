@@ -35,8 +35,8 @@ def test_the_sentence_is_not_accidentally_empty():
 def test_prompt_still_carries_the_context_and_question():
     prompt = build_prompt(
         "What is the name?",
-        [{"id": "S1", "filename": "resume.pdf", "text": "RUCHIKA VISPUTE"}],
+        [{"id": "S1", "filename": "resume.pdf", "text": "ALEX MORGAN"}],
     )
 
-    assert "RUCHIKA VISPUTE" in prompt
+    assert "ALEX MORGAN" in prompt
     assert "What is the name?" in prompt
