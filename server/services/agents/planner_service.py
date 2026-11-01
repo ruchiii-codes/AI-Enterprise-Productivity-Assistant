@@ -113,11 +113,48 @@ def plan_route(
             # next to route=summarization, which reads as a bug.
             intent = "summarize_document"
 
+        # Documents present and the classifier chose to answer without them.
+        #
+        # Its own prompt says it MUST prefer retrieval when documents are
+        # available, and it was correctly told they were -- DOCUMENT_STATUS
+        # is substituted with "True". It returned direct_llm regardless, at
+        # temperature 0, for "What is the candidate's name?" in a
+        # conversation holding that candidate's resume. Retrieval never ran.
+        #
+        # The answer still came back correct, which is the part worth
+        # dwelling on: the name was in the conversation history from an
+        # earlier turn, so the model repeated it and the result looked
+        # grounded. In a fresh conversation the same decision produces a
+        # wrong answer or a refusal.
+        #
+        # Strengthening the prompt is not the fix. The instruction already
+        # exists and was ignored, and this is the third place in this system
+        # where the model does not reliably follow a conditional one. So the
+        # decision is taken here instead, where it is deterministic and
+        # testable -- the same reasoning as the summary override above.
+        #
+        # `retrieval_optional` is what keeps general questions working. The
+        # classifier may well have been right that this needs no documents,
+        # and we cannot tell the difference, so we search first and let the
+        # chat service answer generally if the search finds nothing.
+        retrieval_optional = False
+
+        if route == Route.DIRECT_LLM and has_uploaded_documents:
+            logger.info(
+                "Routing override: documents present, searching before "
+                "answering generally"
+            )
+
+            route = Route.RETRIEVAL
+            intent = "search_knowledge"
+            retrieval_optional = True
+
         return {
             "route": route,
             "tool": result.get("tool"),
             "intent": intent,
             "parameters": result.get("parameters", {}),
+            "retrieval_optional": retrieval_optional,
         }
 
     except Exception as e:
@@ -157,4 +194,10 @@ def plan_route(
             "tool": None,
             "intent": "search_knowledge" if has_uploaded_documents else None,
             "parameters": {},
+            # Deliberately strict, unlike the override above. There, the
+            # classifier made a judgement we chose to second-guess. Here it
+            # made none at all, so there is nothing to defer back to -- and a
+            # question that genuinely needs the documents should be told they
+            # held no answer rather than answered from general knowledge.
+            "retrieval_optional": False,
         }

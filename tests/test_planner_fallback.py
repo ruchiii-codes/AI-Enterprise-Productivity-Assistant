@@ -323,8 +323,8 @@ def test_successful_classification_is_unaffected(monkeypatch):
         },
     )
 
-    plan = plan_route("what is python", has_uploaded_documents=True)
+    plan = plan_route("what is python", has_uploaded_documents=False)
 
-    # Documents present, but the classifier succeeded and chose direct_llm.
-    # That is its decision to make; only FAILURE triggers the fallback.
+    # No documents, so the classifier's decision stands untouched.
     assert plan["route"] == Route.DIRECT_LLM
+    assert plan["retrieval_optional"] is False

@@ -19,7 +19,10 @@ from server.db.models import Document, User
 from server.schemas.chat import ChatRequest
 from server.services.agents.orchestrator_service import execute
 from server.services.agents.planner_service import Route, plan_route
-from server.services.agents.prompt_builder import build_messages
+from server.services.agents.prompt_builder import (
+    UNGROUNDED_NOTICE,
+    build_messages,
+)
 from server.services.conversations.conversation_service import (
     get_conversation,
     update_conversation_title,
@@ -209,6 +212,12 @@ def _handle_chat(
         sorted(plan.get("parameters") or {}),
     )
 
+    # Set when retrieval was a precaution rather than a request and found
+    # nothing, so this turn answers generally instead. It changes which
+    # system prompt is used below, and withdraws conversation history as a
+    # source of claims about the documents.
+    degraded = False
+
     # -----------------------------
     # Orchestrator
     # -----------------------------
@@ -265,16 +274,42 @@ def _handle_chat(
         if route == Route.RETRIEVAL:
 
             if result["prompt"] is None:
-                return {
-                    "answer": "I couldn't find any relevant information in the uploaded documents.",
-                    "sources": [],
+                # Nothing relevant. What that means depends on who chose
+                # retrieval.
+                #
+                # If the classifier asked for it, the user wanted their
+                # documents consulted and the honest answer is that they
+                # held nothing -- unchanged behaviour, and the reason this
+                # is a branch rather than a blanket fallback.
+                #
+                # If WE overrode a direct_llm decision, retrieval was a
+                # precaution rather than a request. Reporting "not found in
+                # your documents" to someone who asked a general question
+                # would be a worse answer than the one the classifier
+                # originally wanted to give.
+                if not plan.get("retrieval_optional"):
+                    return {
+                        "answer": "I couldn't find any relevant information in the uploaded documents.",
+                        "sources": [],
+                    }
+
+                logger.info(
+                    "Optional retrieval found nothing; answering generally"
+                )
+
+                degraded = True
+                prompt = chat_request.question
+                results = {
+                    "metadatas": [],
+                    "source_map": {},
                 }
 
-            prompt = result["prompt"]
-            results = {
-                "metadatas": result["metadatas"],
-                "source_map": result.get("source_map") or {},
-            }
+            else:
+                prompt = result["prompt"]
+                results = {
+                    "metadatas": result["metadatas"],
+                    "source_map": result.get("source_map") or {},
+                }
 
         # Tool & Summarization
         else:
@@ -328,7 +363,7 @@ def _handle_chat(
         }
 
     # Build messages for the LLM
-    if route == Route.RETRIEVAL:
+    if route == Route.RETRIEVAL and not degraded:
         # RAG already retrieved the document context.
         # Send the grounded prompt explicitly to the LLM.
         messages = [
@@ -351,6 +386,14 @@ def _handle_chat(
         messages = build_messages(
             history=history,
             current_prompt=prompt,
+            # Only on the degraded path. The documents were searched and held
+            # nothing, so the standing rule that lets the model answer about
+            # uploaded documents from conversation context has to be
+            # withdrawn for this turn -- otherwise an earlier ungrounded
+            # answer becomes the evidence for this one, which is exactly how
+            # a name the documents were never consulted for came back looking
+            # correct.
+            extra_system=UNGROUNDED_NOTICE if degraded else None,
         )
 
     add_message(
