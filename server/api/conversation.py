@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from server.auth.dependencies import get_current_user
@@ -67,10 +67,23 @@ def remove_conversation(
         user_id=current_user.id,
     )
 
+    # 404, not a 200 whose body says "not found".
+    #
+    # delete_conversation returns None for a conversation this user does not
+    # own, so nothing was ever deleted across accounts -- the authorisation
+    # held. What was wrong is that the refusal was reported as success: a
+    # caller reading the status code, and anything monitoring or testing by
+    # status code, saw 200 and concluded the delete had happened. A refusal
+    # that announces itself as success is how this class of bug stays hidden.
+    #
+    # 404 rather than 403, matching the chat route, and deliberately the same
+    # answer a conversation that does not exist gets: 403 would confirm that
+    # the id belongs to somebody, which is an enumeration oracle.
     if deleted is None:
-        return {
-            "message": "Conversation not found."
-        }
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        )
 
     return {
         "message": "Conversation deleted successfully."
@@ -88,10 +101,14 @@ def pin_conversation(
         user_id=current_user.id,
     )
 
+    # Same policy as the delete route above, for the same reason: the pin was
+    # correctly refused, but reporting it as 200 told the caller it had
+    # worked.
     if conversation is None:
-        return {
-            "message": "Conversation not found."
-        }
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        )
 
     return {
         "message": "Conversation pin status updated.",

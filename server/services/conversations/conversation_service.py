@@ -64,10 +64,20 @@ def get_user_conversations(
         .filter(
             Conversation.user_id == user_id
         )
+        # Newest first. The id is the only creation-order signal this table
+        # has -- Conversation carries no created_at column -- and because ids
+        # are unique and monotonic, ordering on it is total: there is no tie
+        # for a secondary key to break, which is what a timestamp would have
+        # needed. Descending, so the conversation a user just started is the
+        # one at the top of their list.
+        #
+        # Pinned conversations still come first as a group, and still in pin
+        # order within it. That grouping is a separate feature from
+        # chronological order and is deliberately left as it was.
         .order_by(
             Conversation.is_pinned.desc(),
             Conversation.pinned_at.asc(),
-            Conversation.id.asc(),
+            Conversation.id.desc(),
         )
         .all()
     )
