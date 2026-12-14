@@ -32,7 +32,16 @@ One variable, read once at boot by `src/config/env.js`:
 | `VITE_API_BASE_URL` | `http://localhost:8000` | Base URL of the FastAPI backend |
 
 Vite only exposes variables prefixed with `VITE_`. `.env` is gitignored;
-`.env.example` is the tracked template.
+`.env.example` is the tracked template. Nothing secret belongs here — anything
+Vite builds ships to the browser. API keys and OAuth credentials go in the
+backend `.env` at the repository root.
+
+`src/config/env.js` also holds `MAX_UPLOAD_BYTES` (20 MB), which **must stay
+in step with `client_max_body_size` in
+`.platform/nginx/conf.d/upload_size.conf`**. nginx rejects a larger body
+before the application sees it, and that response carries no CORS headers, so
+the browser cannot read it — the size is checked here to give the user a real
+message instead of a bare network error.
 
 ## Scripts
 
@@ -58,7 +67,7 @@ src/
 │   └── ui/         # Shared presentational pieces (Brand, Field, ...)
 ├── config/         # Environment and storage-key constants
 ├── context/        # AuthContext provider and its context object
-├── hooks/          # useAuth
+├── hooks/          # useAuth, useMobileSidebar
 ├── pages/          # One component per route
 ├── styles/         # theme.css plus per-area stylesheets
 └── test/           # Vitest setup
@@ -82,6 +91,18 @@ src/
 npm run test:run
 ```
 
-39 tests over the API client, route protection, and the Login, Chat,
-ForgotPassword, ResetPassword and NotFound pages. They run in jsdom against
-mocked `fetch` — no backend is required.
+101 tests over the API client, upload validation, route protection, the mobile
+sidebar, Markdown overflow, and the Login, Chat, ForgotPassword, ResetPassword
+and NotFound pages. They run in jsdom against mocked `fetch` — no backend is
+required.
+
+Two limits of jsdom are worth knowing before adding to these:
+
+- **There is no layout engine.** Nothing can report that an element is wider
+  than its container, so the mobile tests assert structure and the CSS
+  contract — that a table has a scroll container, that the flex item can
+  shrink — rather than rendered geometry. Viewport-dependent behaviour is
+  driven by stubbing `window.matchMedia`, which jsdom does not implement.
+- **Vitest stubs CSS imports to an empty string**, `?raw` included. A test
+  that needs the stylesheet's text must read it from disk, or it will assert
+  against nothing and pass.

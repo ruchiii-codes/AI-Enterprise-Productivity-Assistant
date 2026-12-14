@@ -7,22 +7,28 @@ This document covers the main steps required to deploy WorkMind to AWS.
 ## Deployment Architecture
 
 ```text
-React Frontend
-      │
-      ▼
- AWS Amplify
-      │
-      ▼
-FastAPI Backend
-      │
-      ▼
-Elastic Beanstalk
-      │
-      ├── Gmail
-      ├── Google Calendar
-      ├── GitHub
-      └── LLM / AI Services
+React Frontend                       FastAPI Backend
+      │                                    │
+      ▼                                    ▼
+ AWS Amplify  ────────── HTTPS ───────▶ CloudFront
+                                           │
+                                           ▼
+                                   Elastic Beanstalk
+                                     (Docker, ALB)
+                                           │
+      ┌──────────────┬─────────────────────┼──────────┐
+      ▼              ▼                     ▼          ▼
+┌─────────────┐  ┌────────┐       ┌────────────┐  ┌───────┐
+│RDS Postgres │  │   S3   │       │   Gmail    │  │  LLM  │
+│ + pgvector  │  │uploads │       │  Calendar  │  │(Open- │
+└─────────────┘  └────────┘       │   GitHub   │  │router)│
+                                  └────────────┘  └───────┘
 ```
+
+CloudFront sits in front of the backend so the frontend reaches it over HTTPS
+on a stable hostname. Its origin response timeout must be at least as long as
+the slowest request the application can make — a document-grounded turn makes
+five sequential LLM calls.
 
 ---
 
@@ -79,7 +85,17 @@ docker run -p 8000:8000 --env-file .env -v workmind-data:/app/data workmind-back
 Notes:
 
 - `/app/data` is a volume. Uploads, the ChromaDB vector store and the SQLite
-  database live there; without the volume they are lost on every restart.
+  database live there; without the volume they are lost on every restart. In
+  production none of the three is relied on: the database is RDS, vectors are
+  read from pgvector and uploads go to S3, precisely because the volume does
+  not survive a deployment.
+- `client_max_body_size` is raised to 20 MB in
+  `.platform/nginx/conf.d/upload_size.conf`. nginx rejects a larger body
+  itself, before the application sees it, and **that 413 carries no CORS
+  headers** — so the browser refuses to let the frontend read it and `fetch`
+  fails with a bare network error. The frontend therefore checks the size
+  before uploading; `MAX_UPLOAD_BYTES` in `frontend/src/config/env.js` must be
+  kept in step with this value.
 - The container runs as a non-root user and exposes `/health` for the
   load balancer. `/health` runs `SELECT 1`, so it returns **503
   `{"status": "degraded", "database": "unreachable"}`** when the database is
@@ -99,15 +115,47 @@ Notes:
 
 ### Persistence
 
-SQLite on a container filesystem is not suitable for production. For a real
-deployment, provision RDS and set:
+SQLite on a container filesystem is not suitable for production, and
+`ENVIRONMENT=production` refuses to start on it. Production runs RDS
+PostgreSQL:
 
 ```text
 DATABASE_URL=postgresql+psycopg://user:password@host:5432/workmind
 ```
 
-Then run `alembic upgrade head` against it. No code changes are required —
-the URL is the only thing that differs.
+No code changes are required — the URL is the only thing that differs. The
+container runs `alembic upgrade head` on start, so the schema is applied by
+the deploy itself.
+
+Two things follow the database rather than living beside it:
+
+**Uploaded PDFs go to S3.** Set `S3_BUCKET` (and optionally `S3_PREFIX`,
+default `uploads`). A file written to the container's volume outlives neither
+a redeploy nor an instance replacement, while its row in Postgres does —
+leaving a document the user can see listed and cannot open. Unset means
+local-only storage, which is the right default for development and tests.
+
+**Vectors go to pgvector, in the same RDS instance.** Set
+`VECTOR_STORE=pgvector`. The `document_chunks` table and its vector column are
+created by migration `c3a1f0b94e27`, which skips itself on SQLite.
+
+### Switching the vector store
+
+Writes always go to **both** stores; `VECTOR_STORE` selects only which one
+answers retrieval. The store that is not being read is kept current, so this
+switch needs no backfill and no second deployment, and it can be reversed the
+same way.
+
+The code default is `chroma`, deliberately: switching reads is the last step,
+taken once the Postgres copy has been seen to work.
+
+| `VECTOR_STORE` | Reads from | A failed Postgres write is |
+|---|---|---|
+| `chroma` (default) | ChromaDB, on the container volume | Logged and swallowed — the upload did work and the user can search it |
+| `pgvector` | Postgres | Raised; the upload fails, because the document would otherwise be silently unsearchable |
+
+The value is compared case-insensitively and trimmed, since it arrives as an
+Elastic Beanstalk environment property typed by hand.
 
 ### Migrations
 
@@ -150,17 +198,29 @@ Then deploy the frontend through AWS Amplify.
 
 WorkMind uses environment variables for application secrets and external services.
 
-| Category | Examples |
+| Category | Variables |
 |---|---|
-| LLM | OpenRouter API key |
-| Authentication | JWT secret |
-| Email | SMTP configuration |
-| Google | OAuth client ID and secret |
-| GitHub | OAuth client ID and secret |
-| Database | Database configuration |
-| Frontend | Backend API URL |
+| LLM | `OPENROUTER_API_KEY` |
+| Authentication | `JWT_SECRET_KEY`, `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES` |
+| Email | `EMAIL_HOST`, `EMAIL_PORT`, `EMAIL_USERNAME`, `EMAIL_PASSWORD`, `EMAIL_TIMEOUT` |
+| Google | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `GOOGLE_CALENDAR_REDIRECT_URI` |
+| GitHub | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_REDIRECT_URI` |
+| Database | `DATABASE_URL`, `DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_CONNECT_TIMEOUT` |
+| Object storage | `S3_BUCKET`, `S3_PREFIX` |
+| Vector store | `VECTOR_STORE` |
+| Scaling | `REDIS_URL`, `TRUSTED_PROXY_COUNT`, `WEB_CONCURRENCY` |
+| Observability | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`, `LANGFUSE_TRACING_ENABLED`, `LOG_LEVEL` |
+| Frontend | `FRONTEND_URL`, and `VITE_API_BASE_URL` on the Amplify side |
 
-Use `.env.example` as the reference.
+Every variable is declared in `server/config.py`, which is the only place the
+application reads the environment — a missing or malformed value fails at
+startup rather than surfacing as `None` inside a request.
+
+`.env.example` carries the variables you normally set, grouped as Required,
+Email, Integrations and Deployment. The rest — pool sizing, token lifetime,
+SMTP timeout — have defaults in `config.py` and are listed above only because
+they can be overridden. In production these are set as Elastic Beanstalk
+environment properties, never committed.
 
 Never commit the real `.env` file or other files containing secrets.
 
@@ -299,7 +359,12 @@ Test the live application for:
 
 - PDF upload
 - Document questions
-- Conversation memory
+- Referential follow-ups ("what evidence supports that?")
+- Conversation memory, ordering and deletion
+
+Also upload a PDF that is **empty, corrupt and text-free** (a pure scan), and
+one **over 20 MB**. All four must report a problem with the file rather than a
+server error.
 
 ### Integrations
 
@@ -307,12 +372,26 @@ Test the live application for:
 - Google Calendar
 - GitHub
 
+Test each one **disconnected** as well as connected. A disconnected
+integration must say so and point at Settings, not report a temporary failure.
+
 ### Multi-Tool Workflows
 
 - GitHub → Gmail
-- GitHub → Calendar
 - Calendar → Gmail
 - Gmail → Calendar
+
+Verify that the tool actually ran, rather than that the answer claims it did.
+
+### Mobile
+
+At 375px width, on a real device:
+
+- The sidebar opens from the menu button and by a left-edge swipe, and closes
+  by the backdrop, Escape, a leftward swipe, or picking a conversation
+- Wide Markdown tables scroll horizontally
+- Prose and bullet points beside them wrap rather than being cut off
+- Reopening a conversation lands on the latest message, not the first
 
 Also verify that no production feature is still using a local `localhost` URL.
 

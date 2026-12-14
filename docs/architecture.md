@@ -25,12 +25,18 @@ WorkMind is built with a React frontend and a FastAPI backend. The backend handl
     ┌──────────┐       ┌─────────────┐      ┌────────────┐
     │   Auth   │       │  AI + RAG   │      │   Tools    │
     │ & Memory │       │             │      │            │
-    └──────────┘       └──────┬──────┘      └─────┬──────┘
-                              │                    │
-                              ▼                    ├── Gmail
-                         ┌──────────┐              ├── Calendar
-                         │ ChromaDB │              ├── GitHub
-                         └──────────┘              └── MCP
+    └─────┬────┘       └──────┬──────┘      └─────┬──────┘
+          │                   │                    │
+          │                   ▼                    ├── Gmail
+          │        ┌─────────────────────┐         ├── Calendar
+          │        │    Vector store     │         ├── GitHub
+          │        │  pgvector (prod)    │         └── MCP
+          │        │  ChromaDB (local)   │
+          │        └─────────────────────┘
+          ▼
+   ┌───────────────┐
+   │ RDS Postgres  │  (SQLite in development)
+   └───────────────┘
 
 ```
 
@@ -44,8 +50,29 @@ WorkMind is built with a React frontend and a FastAPI backend. The backend handl
 | Memory | Conversation history and persistence |
 | RAG | Document retrieval and context generation |
 | Tool Layer | Gmail, Calendar, GitHub and MCP operations |
-| ChromaDB | Vector storage and semantic search |
-| SQLite | User, conversation and application data |
+| Vector store | Chunk embeddings and semantic search — pgvector in production, ChromaDB in development |
+| Relational database | User, conversation, document and integration data — RDS PostgreSQL in production, SQLite in development |
+| Object storage | Uploaded PDFs — S3 in production, the local filesystem in development |
+
+### Storage selection
+
+Three environment variables decide which of each pair is used:
+`DATABASE_URL`, `VECTOR_STORE` and `S3_BUCKET`. No code branches on an
+"environment"; each component asks its own setting.
+
+The two vector stores are kept in step rather than swapped. **Every upload is
+written to both**, and `VECTOR_STORE` selects only which one answers
+retrieval. That makes the read side switchable in either direction without a
+deployment and without a backfill, since the store that is not being read is
+still current. The Postgres mirror is skipped where it cannot exist —
+development and the test suite run on SQLite, where the vector table is not
+created — so locally Chroma is the only store. While Chroma answers reads, a failed mirror write to Postgres
+is logged and swallowed — the upload genuinely did succeed and the user can
+search it. Once Postgres answers reads, the same failure means the document is
+unsearchable, so the upload fails instead of lying about it.
+
+Chroma's data lives on the container's volume, which no deployment survives.
+That is the reason for keeping vectors in Postgres at all.
 
 ---
 
@@ -58,13 +85,15 @@ PDF Upload
     ↓
 Text Extraction
     ↓
-Cleaning + Chunking
+Cleaning + Parent-Child Chunking
     ↓
 Embeddings
     ↓
-ChromaDB
+Vector store  (ChromaDB, mirrored to pgvector on Postgres)
     ↓
 User Query
+    ↓
+Query Rewriting + Multi-Query + HyDE
     ↓
 Semantic Search + BM25
     ↓
@@ -89,6 +118,46 @@ Answer
 | Context Compression | Keep only useful retrieved information |
 
 Additional retrieval techniques include query rewriting, multi-query retrieval, HyDE, and parent-child retrieval.
+
+### Retrieval settings
+
+| Setting | Value | Purpose |
+|---|---|---|
+| Embedding model | `BAAI/bge-small-en-v1.5` (384-dim) | Chunk and query vectors |
+| Reranker | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Reorders hybrid candidates |
+| Candidates per query | 10 | Fetched per search before filtering |
+| Context budget | 7 chunks | Passed to the model |
+| Distance cutoff | 1.8 | Candidates further away are dropped |
+
+These last three were tuned against `data/evaluation_questions.json`. A
+different corpus would need them re-measured.
+
+Two properties of this stage are deliberate and worth stating, because both
+were once otherwise:
+
+- **Reranking orders the context; it never shrinks it.** Anything the distance
+  filter accepted is kept while a slot in the budget remains. A relevance
+  floor applied to unbounded logits is not comparable across content, so it
+  must not be what decides how much context the model receives.
+- **The question as asked is always searched**, alongside every rewrite and
+  expansion of it. A rewrite that drifts can add candidates but cannot replace
+  the original.
+
+### Grounding
+
+Generation is history-aware as well as retrieval. A follow-up such as "what
+evidence supports that?" carries its referent into the prompt in one of two
+forms: the rewritten, reference-resolved question, or — when the rewrite
+resolved nothing — the most recent **user** turn.
+
+Never an earlier *assistant* turn. A previous answer is model output, and
+placing it beside the documents would let one answer become the evidence for
+the next. An earlier question is the user's own words and names a subject
+without asserting anything about it.
+
+The original question always remains authoritative; the resolved form is
+supplied only to identify what the question points at, and is dropped when it
+adds nothing.
 
 ---
 
@@ -123,13 +192,28 @@ RAG Summary     Tool
 | Orchestrator | Coordinates multi-step workflows |
 
 WorkMind supports workflows where one tool's result is used by another tool.
-
-Examples:
+Three chained workflows are implemented:
 
 - GitHub → Gmail
-- GitHub → Calendar
 - Calendar → Gmail
 - Gmail → Calendar
+
+### Deterministic routing overrides
+
+The planner is an LLM, and three of its decisions are taken in code instead.
+Each is a case where no prompt wording could fix the outcome, because the
+classifier either cannot express the answer or has been observed ignoring the
+instruction:
+
+| Override | Why |
+|---|---|
+| A whole-document summary classified as retrieval | "Summarize this document" is not a search for a passage; it needs the summarization route, not the seven most relevant chunks |
+| `direct_llm` while documents exist | The planner has returned it for document questions despite being told documents were present. Retrieval runs anyway, and the turn answers generally only if the search finds nothing |
+| GitHub activity requested by email | Two integrations in one sentence, which the single-tool schema cannot represent. Asked for both, the classifier named neither tool, and the turn explained to the user how to call the GitHub API themselves while holding a live GitHub connection |
+
+The predicate for the GitHub-by-email override lives in the planner and is
+imported by the orchestrator, so the routing decision and the workflow it
+routes to cannot drift apart.
 
 ---
 
