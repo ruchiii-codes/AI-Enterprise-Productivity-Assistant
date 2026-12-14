@@ -36,6 +36,52 @@ def _is_whole_document_summary(query: str) -> bool:
     )
 
 
+# The two halves of a GitHub-activity-by-email request. Kept here, beside the
+# override that acts on them, and imported by the orchestrator so that the
+# routing decision and the workflow it routes to cannot drift apart -- the
+# orchestrator held its own copy of these lists, which meant a request could
+# satisfy one gate and not the other and fall silently between them.
+_EMAIL_SEND_PHRASES = (
+    "email me",
+    "email it",
+    "email a summary",
+    "send me an email",
+    "send an email",
+    "mail me",
+)
+
+_GITHUB_ACTIVITY_PHRASES = (
+    "recent activity",
+    "latest activity",
+    "most recent activity",
+    "github activity",
+)
+
+
+def is_github_email_request(question: str) -> bool:
+    """A request to fetch GitHub activity AND email it onward.
+
+    Two integrations in one sentence, which the classifier does not handle:
+    its schema has room for a single tool and a single intent, so asked to
+    "find my recent GitHub activity and email me a summary of it" it returned
+    neither tool. The turn then answered from general knowledge and explained
+    to the user how they might do it themselves, while both integrations sat
+    connected and ready.
+
+    Decided here rather than in the prompt, for the third time in this
+    function and for the same reason as the two overrides below it: the
+    classifier cannot express the answer, so no wording will fix it.
+    """
+
+    lowered = question.lower()
+
+    return (
+        "github" in lowered
+        and any(phrase in lowered for phrase in _EMAIL_SEND_PHRASES)
+        and any(phrase in lowered for phrase in _GITHUB_ACTIVITY_PHRASES)
+    )
+
+
 def plan_route(
     query: str,
     history=None,
@@ -138,6 +184,36 @@ def plan_route(
         # and we cannot tell the difference, so we search first and let the
         # chat service answer generally if the search finds nothing.
         retrieval_optional = False
+
+        # Two integrations in one request, which the classifier's schema
+        # cannot represent -- so whatever it chose for this question, it was
+        # not the chained workflow the orchestrator already implements.
+        #
+        # Placed before the documents override deliberately. That one turns
+        # direct_llm into retrieval whenever documents exist, so with a resume
+        # uploaded this request was being sent to document search: it found
+        # nothing about GitHub, retrieval_optional let it answer generally,
+        # and the user was told how to use the GitHub API by an assistant
+        # holding a live GitHub connection.
+        #
+        # The tool is set here too. The orchestrator's TOOL branch rejects a
+        # plan with no tool or intent, and the classifier that failed to route
+        # this also named neither.
+        if is_github_email_request(query):
+            logger.info(
+                "Routing override: GitHub activity requested by email"
+            )
+
+            route = Route.TOOL
+            intent = "github_activity_email"
+
+            return {
+                "route": route,
+                "tool": "github",
+                "intent": intent,
+                "parameters": result.get("parameters", {}),
+                "retrieval_optional": False,
+            }
 
         if route == Route.DIRECT_LLM and has_uploaded_documents:
             logger.info(

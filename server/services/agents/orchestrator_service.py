@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta, timezone
 
-from server.services.agents.planner_service import Route
+from server.services.agents.planner_service import (
+    Route,
+    is_github_email_request,
+)
 from server.services.agents.retriever_agent import retrieve
 from server.services.agents.summarization_service import summarize
 from server.services.integrations.calendar.calendar_tool import (
@@ -86,31 +89,10 @@ def execute(
         # =========================================================
         question_lower = question.lower()
 
-        github_email_request = (
-            "github" in question_lower
-            and any(
-                phrase in question_lower
-                for phrase in [
-                    "email me",
-                    "email it",
-                    "email a summary",
-                    "send me an email",
-                    "send an email",
-                    "mail me",
-                ]
-            )
-            and any(
-                phrase in question_lower
-                for phrase in [
-                    "recent activity",
-                    "latest activity",
-                    "most recent activity",
-                    "github activity",
-                ]
-            )
-        )
-
-        if github_email_request:
+        # The planner's predicate, not a second copy of it. These lists used
+        # to be duplicated here, so a request could pass the routing override
+        # and fail this gate -- or the reverse -- and fall between them.
+        if is_github_email_request(question):
             # Step 1: Get GitHub activity
             github_result = github_get_recent_activity(
                 user_id=user_id,

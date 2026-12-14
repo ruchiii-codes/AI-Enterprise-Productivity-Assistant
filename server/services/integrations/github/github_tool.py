@@ -170,6 +170,41 @@ def github_list_pull_requests(
 
 
 
+def _push_commit_count(payload: dict) -> int:
+    """How many commits a PushEvent carried.
+
+    `size` first, `commits` only as a fallback. The Events API reports the
+    push's commit count in `size`, and the `commits` array beside it is a
+    convenience sample, not the record: GitHub caps it at 20 entries and
+    returns it empty on plenty of real pushes. Counting the array therefore
+    reported "Pushed 0 commit(s)" for pushes that plainly had commits in them,
+    which is what was seen against AI-Video-Assistant.
+
+    `distinct_size` is deliberately not preferred: it excludes commits already
+    reachable from another ref, so a push of three commits can report one, and
+    the user is asking what they pushed rather than what was new to the graph.
+
+    A push event is one event however many commits it carried, which is why
+    this counts the payload rather than the events -- the two are not the same
+    number and the summary should not conflate them.
+    """
+
+    size = payload.get("size")
+
+    # Not `if size:` -- a push really can report zero commits (a forced
+    # update to an existing ref), and that zero is the correct answer rather
+    # than a reason to go looking in the array.
+    if isinstance(size, int) and size >= 0:
+        return size
+
+    commits = payload.get("commits")
+
+    if isinstance(commits, list):
+        return len(commits)
+
+    return 0
+
+
 def github_get_recent_activity(
     user_id: int,
     max_results=20,
@@ -194,9 +229,10 @@ def github_get_recent_activity(
         created_at = event.get("created_at", "")
 
         if event_type == "PushEvent":
-            commits = event.get("payload", {}).get("commits", [])
-            count = len(commits)
-            description = f"Pushed {count} commit(s)"
+            count = _push_commit_count(event.get("payload") or {})
+            description = (
+                f"Pushed {count} commit{'' if count == 1 else 's'}"
+            )
 
         elif event_type == "IssuesEvent":
             action = event.get("payload", {}).get("action", "updated")
