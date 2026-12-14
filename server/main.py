@@ -82,9 +82,7 @@ app = FastAPI(
     **docs_urls,
 )
 
-# -----------------------------
 # Rate limiting
-# -----------------------------
 app.state.limiter = limiter
 app.add_exception_handler(
     RateLimitExceeded,
@@ -92,10 +90,7 @@ app.add_exception_handler(
 )
 app.add_middleware(SlowAPIMiddleware)
 
-
-# -----------------------------
 # Request logging
-# -----------------------------
 @app.middleware("http")
 async def request_monitoring(request: Request, call_next):
     start_time = time.perf_counter()
@@ -127,10 +122,7 @@ async def request_monitoring(request: Request, call_next):
 
         raise
 
-
-# -----------------------------
 # CORS
-# -----------------------------
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -148,9 +140,7 @@ app.add_middleware(
     ],
 )
 
-# -----------------------------
 # Routers
-# -----------------------------
 app.include_router(upload_router)
 app.include_router(auth_router)
 app.include_router(conversation_router)
@@ -161,10 +151,7 @@ app.include_router(gmail_auth_router)
 app.include_router(calendar_auth_router)
 app.include_router(chat_router)
 
-
-# -----------------------------
 # Service routes
-# -----------------------------
 @app.get("/")
 def home():
     return {
