@@ -5,12 +5,34 @@
  * Presentational. onSuggestionSelect fills the composer from the empty-state
  * prompt chips.
  */
+import { useEffect, useLayoutEffect, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 // Tables are a GitHub extension, not part of CommonMark, so react-markdown
 // renders them as literal pipe characters without this plugin. It also
 // enables strikethrough, task lists and bare-URL autolinking. The table
 // styling in styles/chat.css was already written for this.
 import remarkGfm from "remark-gfm";
+
+/**
+ * Markdown component overrides.
+ *
+ * A table is wrapped in its own scroll container. Declared outside the
+ * component so the object identity is stable -- a fresh object every render
+ * makes react-markdown rebuild the whole tree on each keystroke.
+ *
+ * A wrapper rather than `overflow-x` on the table itself: an element cannot
+ * scroll its own overflow and still be laid out by its parent's width, and
+ * `.chat-messages` sets `overflow-x: hidden`, which was clipping the
+ * overflowing table so there was nothing left to scroll. That is why the
+ * table ran off the screen AND could not be scrolled back.
+ */
+const MARKDOWN_COMPONENTS = {
+  table: ({ children, ...props }) => (
+    <div className="message-table-scroll">
+      <table {...props}>{children}</table>
+    </div>
+  ),
+};
 
 export function MessageList({
   documents,
@@ -23,8 +45,48 @@ export function MessageList({
   // The extracted markup calls setMessage for the suggestion chips.
   const setMessage = onSuggestionSelect;
 
+  const scrollRef = useRef(null);
+
+  // Nothing ever scrolled this container, so a reload left the reader at
+  // scrollTop 0 -- the first message of the conversation -- and they had to
+  // scroll down through the whole history to find the answer they came back
+  // for.
+  //
+  // useLayoutEffect, not useEffect: this runs before the browser paints, so
+  // the transcript appears already at the bottom rather than appearing at the
+  // top and visibly jumping. Assigning scrollTop directly rather than
+  // scrollIntoView({behavior: "smooth"}) for the same reason -- a smooth
+  // scroll through a long conversation is a long animation the reader has to
+  // sit through.
+  useLayoutEffect(() => {
+    const container = scrollRef.current;
+
+    if (!container || loadingConversation) {
+      return;
+    }
+
+    container.scrollTop = container.scrollHeight;
+  }, [messages, loadingConversation, sending]);
+
+  // Images and fonts settle after the first paint and change the height, so a
+  // long conversation can finish laying out below where it was just scrolled
+  // to. One correction on the next frame covers it.
+  useEffect(() => {
+    const container = scrollRef.current;
+
+    if (!container || loadingConversation) {
+      return;
+    }
+
+    const frame = requestAnimationFrame(() => {
+      container.scrollTop = container.scrollHeight;
+    });
+
+    return () => cancelAnimationFrame(frame);
+  }, [loadingConversation, messages.length]);
+
   return (
-    <div className="chat-messages">
+    <div className="chat-messages" ref={scrollRef} data-testid="chat-messages">
           
           {documents.length > 0 && (
             <div className="uploaded-documents">
@@ -148,7 +210,10 @@ export function MessageList({
                     </span>
 
                     <div className="message-markdown">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        components={MARKDOWN_COMPONENTS}
+                      >
                         {item.content}
                       </ReactMarkdown>
                     </div>

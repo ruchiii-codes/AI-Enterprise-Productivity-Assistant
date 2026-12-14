@@ -37,6 +37,47 @@
 }
 
 
+/* The drawer's dismiss layer. Mobile only -- it is rendered only while the
+   drawer is open, which on desktop is never. */
+.chat-sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+
+  background: rgba(0, 0, 0, 0.5);
+}
+
+/* Hidden by default and revealed at the mobile breakpoint: on desktop the
+   sidebar is permanently visible, so a menu button would toggle nothing. */
+.chat-menu-button {
+  display: none;
+
+  align-items: center;
+  justify-content: center;
+
+  /* 40px square: Apple and Google both put the minimum comfortable touch
+     target at around 44px, and a 375px-wide screen has no room to spare. */
+  width: 40px;
+  height: 40px;
+  margin-right: 4px;
+
+  border: 1px solid var(--wm-border);
+  border-radius: 8px;
+
+  background: transparent;
+  color: var(--wm-text);
+
+  font-size: 16px;
+  line-height: 1;
+
+  cursor: pointer;
+}
+
+.chat-menu-button:hover {
+  background: var(--wm-accent-soft);
+}
+
+
 /* This is the important missing piece */
 .chat-sidebar-inner {
   width: 100%;
@@ -872,9 +913,37 @@
   border-top: 1px solid var(--wm-border);
 }
 
-.message-markdown table {
-  width: 100%;
+/* The scroll container react-markdown wraps every table in.
+
+   A wide table used to run off the right of the viewport with no way to
+   scroll it back: it cannot shrink below the width its cells need, and
+   `.chat-messages` sets `overflow-x: hidden`, so the part that stuck out was
+   simply clipped. Scrolling has to happen in a box of its own, inside that
+   hidden overflow, rather than being left to an ancestor that refuses it. */
+.message-table-scroll {
+  max-width: 100%;
   margin: 14px 0;
+
+  overflow-x: auto;
+
+  /* Momentum scrolling on iOS, and a scrollbar that does not sit on top of
+     the last row on platforms that overlay it. */
+  -webkit-overflow-scrolling: touch;
+
+  scrollbar-width: thin;
+  scrollbar-color: #303039 transparent;
+}
+
+.message-markdown table {
+  /* Fills the width when the content is narrow, and grows past it -- taking
+     the container's scrollbar with it -- when the content is wide. `width:
+     100%` alone forced the table to the container's width and let the cells
+     overflow it instead. */
+  width: max-content;
+  min-width: 100%;
+
+  /* The margin now belongs to the scroll container. */
+  margin: 0;
 
   border-collapse: collapse;
 
@@ -1125,8 +1194,42 @@
 
 @media (max-width: 760px) {
 
+  /* A drawer, not a deleted element.
+
+     This rule was `display: none`, and nothing replaced it -- no menu
+     button, no gesture -- so every conversation, the new chat button and the
+     workspace link were simply unreachable below 760px. It is now slid off
+     the left edge and brought back by .chat-sidebar-open.
+
+     Translated rather than hidden so it can animate, and so its contents stay
+     in the accessibility tree for a screen reader that is already inside
+     them. `visibility: hidden` while closed keeps it out of the tab order
+     without costing the transition, which `display: none` would. */
   .chat-sidebar {
-    display: none;
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 60;
+
+    height: 100dvh;
+
+    transform: translateX(-100%);
+    visibility: hidden;
+
+    transition: transform 0.22s ease, visibility 0s linear 0.22s;
+
+    box-shadow: 2px 0 18px rgba(0, 0, 0, 0.45);
+  }
+
+  .chat-sidebar-open {
+    transform: translateX(0);
+    visibility: visible;
+
+    transition: transform 0.22s ease, visibility 0s linear 0s;
+  }
+
+  .chat-menu-button {
+    display: inline-flex;
   }
 
   .chat-header {

@@ -16,6 +16,7 @@ import { CONVERSATION_STORAGE_KEY } from "../config/env";
 import { getConversationMessages } from "../api/messages";
 import { sendChatMessage } from "../api/chat";
 import { uploadDocument } from "../api/documents";
+import useMobileSidebar from "../hooks/useMobileSidebar";
 import { getConversationDocuments } from "../api/documents";
 // Chat renders the sidebar and ProfileMenu without AppLayout, so it must load
 // the layout styles itself: .new-chat-button and .user-avatar are defined only
@@ -25,8 +26,12 @@ import "../styles/chat.css";
 import ProfileMenu from "../components/layout/ProfileMenu";
 
 /**
- * Pinned conversations first, oldest pin first within them, then by id.
- * This comparator was previously duplicated in two handlers.
+ * Pinned conversations first, oldest pin first within them, then newest first.
+ *
+ * This runs on whatever the API returns, so it -- not the server's ORDER BY --
+ * is what the user actually sees. The last line read `a.id - b.id`, which put
+ * the oldest conversation at the top of the list and the one just started at
+ * the bottom.
  */
 function sortConversations(a, b) {
   if (a.is_pinned !== b.is_pinned) {
@@ -37,7 +42,7 @@ function sortConversations(a, b) {
     return new Date(a.pinned_at) - new Date(b.pinned_at);
   }
 
-  return a.id - b.id;
+  return b.id - a.id;
 }
 
 function Chat() {
@@ -50,6 +55,8 @@ function Chat() {
   const [searchResults, setSearchResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [openConversationMenu, setOpenConversationMenu] = useState(null);
+
+  const sidebar = useMobileSidebar();
 
   const [conversationId, setConversationId] = useState(null);
   const [loadingConversation, setLoadingConversation] = useState(true);
@@ -161,6 +168,11 @@ function Chat() {
 
   const handleConversationSelect = async (conversation) => {
 
+    // On mobile the drawer covers the transcript it just switched to, so
+    // choosing a conversation has to dismiss it. Inert on desktop, where the
+    // drawer is never open.
+    sidebar.close();
+
     try {
       setError("");
       setLoadingConversation(true);
@@ -244,6 +256,8 @@ const handleDeleteConversation = async (conversation) => {
   };
 
   const handleNewConversation = async () => {
+
+    sidebar.close();
 
     try {
       setError("");
@@ -388,17 +402,12 @@ const handleDeleteConversation = async (conversation) => {
         (conversation) => conversation.message_count > 0
       );
 
-      const sortedConversations = [...conversationsWithMessages].sort((a, b) => {
-        if (a.is_pinned !== b.is_pinned) {
-          return a.is_pinned ? -1 : 1;
-        }
-      
-        if (a.is_pinned && b.is_pinned) {
-          return new Date(a.pinned_at) - new Date(b.pinned_at);
-        }
-      
-        return a.id - b.id;
-      });
+      // The shared comparator, not a third copy of it. This handler kept its
+      // own inline duplicate, so the list reverted to oldest-first every time
+      // a message was sent even once the others were corrected.
+      const sortedConversations = [...conversationsWithMessages].sort(
+        sortConversations
+      );
 
       setConversations(sortedConversations);
 
@@ -429,8 +438,24 @@ const handleDeleteConversation = async (conversation) => {
   return (
     <main className="chat-page">
 
+      {/* Closes the drawer by tapping away from it. Rendered only while it is
+          open, so it never sits over the desktop layout. */}
+      {sidebar.isOpen && (
+        <div
+          className="chat-sidebar-backdrop"
+          data-testid="sidebar-backdrop"
+          onClick={sidebar.close}
+        />
+      )}
+
       {/* ================= SIDEBAR ================= */}
-      <aside className="chat-sidebar">
+      <aside
+        id="chat-sidebar"
+        className={
+          sidebar.isOpen ? "chat-sidebar chat-sidebar-open" : "chat-sidebar"
+        }
+        data-testid="chat-sidebar"
+      >
       
         <div className="chat-sidebar-inner">
       
@@ -497,6 +522,24 @@ const handleDeleteConversation = async (conversation) => {
         <header className="chat-header">
 
           <div className="chat-header-left">
+
+            {/* The only way into the sidebar below 760px, where it is off
+                screen. Hidden on desktop, where the sidebar is always
+                visible and a menu button would do nothing useful. */}
+            <button
+              type="button"
+              className="chat-menu-button"
+              data-testid="sidebar-toggle"
+              aria-label={
+                sidebar.isOpen ? "Close conversations" : "Open conversations"
+              }
+              aria-expanded={sidebar.isOpen}
+              aria-controls="chat-sidebar"
+              onClick={sidebar.toggle}
+            >
+              <span aria-hidden="true">{sidebar.isOpen ? "✕" : "☰"}</span>
+            </button>
+
             <span className="chat-header-title">
               WorkMind AI
             </span>
