@@ -35,8 +35,117 @@ _SOURCES_PATTERN = re.compile(
 
 _IDENTIFIER_PATTERN = re.compile(r"S\d+", re.IGNORECASE)
 
+# Past this, the resolved form is not a resolved question any more.
+#
+# The rewriter is told "Do not answer the question", and this model has
+# ignored a conditional instruction four times in this system. A rewrite that
+# came back as a full answer would, interpolated below, become ungrounded
+# context sitting next to the documents -- the exact thing the grounded path
+# exists to prevent. Length is a blunt test, but it is the one that does not
+# depend on the model behaving.
+MAX_RESOLVED_QUESTION_LENGTH = 300
 
-def build_prompt(question: str, sources: list[dict]):
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _normalise(text: str) -> str:
+    return _WHITESPACE.sub(" ", text).strip().lower()
+
+
+def _resolved_question_block(question: str, resolved_question) -> str:
+    """The reference-resolution block, or "" when there is nothing to add.
+
+    Returned empty for a standalone question so that the prompt is byte for
+    byte the one this function produced before the block existed. The great
+    majority of questions are standalone, and a change that alters every
+    prompt to fix a minority of them is a worse trade than one that is inert
+    outside the case it addresses.
+    """
+
+    if not resolved_question or not resolved_question.strip():
+        return ""
+
+    if len(resolved_question) > MAX_RESOLVED_QUESTION_LENGTH:
+        return ""
+
+    # Compared loosely: a rewrite that differs only in case or spacing has
+    # resolved nothing, and saying so in the prompt would be noise.
+    if _normalise(question) == _normalise(resolved_question):
+        return ""
+
+    return f"""
+WHAT THIS QUESTION REFERS TO:
+
+The question above refers back to earlier turns in this conversation. With
+those references resolved, it reads:
+
+"{resolved_question.strip()}"
+
+Use this ONLY to understand what the question points at -- which project,
+which answer, which "it". The USER QUESTION above is what you must answer,
+and its wording governs. If the resolved form asks something different from
+what the user actually asked, follow the USER QUESTION.
+
+This resolved form is not document content and is not evidence. Rules 1-12
+still apply in full: answer only from the DOCUMENT CONTEXT above.
+"""
+
+
+def _earlier_topic_block(topic, question: str = "") -> str:
+    """The fallback referent: what an earlier turn in this conversation asked.
+
+    Used only when the rewrite resolved nothing. A question whose entire
+    content is a reference -- "What evidence supports that?" -- cannot be
+    answered without one, and the rewrite is not a reliable way to get it:
+    the rewriter is told to resolve references and not to answer, and asked
+    for the evidence behind a claim it does two other things instead. It
+    returns the question unchanged, or it reasons about the pronoun until its
+    budget is gone and comes back empty. Both were silently swallowed, and the
+    model then received "What evidence supports that?" with no conversation
+    attached and correctly reported that the context did not answer it.
+
+    The user's own earlier question, never the assistant's earlier answer.
+    That distinction is the whole safety of this block: a previous answer is
+    model output, and putting it next to the documents would make it available
+    as evidence for the next one -- the contamination UNGROUNDED_NOTICE exists
+    to prevent. An earlier question is the user's words, and it carries the
+    subject ("my WorkMind project") without asserting anything about it.
+    """
+
+    if not topic or not topic.strip():
+        return ""
+
+    if len(topic) > MAX_RESOLVED_QUESTION_LENGTH:
+        return ""
+
+    # A repeated question names no subject the question does not already
+    # carry, and telling the model it "refers back" to itself is noise.
+    if question and _normalise(question) == _normalise(topic):
+        return ""
+
+    return f"""
+WHAT THIS QUESTION REFERS TO:
+
+This question refers back to an earlier turn in this conversation. The
+earlier turn asked:
+
+"{topic.strip()}"
+
+Use this ONLY to identify the subject the question points at -- which
+project, which document, which "it" or "that". Answer the USER QUESTION
+above, about that subject, from the DOCUMENT CONTEXT.
+
+This is an earlier question, not document content and not evidence. Rules
+1-12 still apply in full: answer only from the DOCUMENT CONTEXT above.
+"""
+
+
+def build_prompt(
+    question: str,
+    sources: list[dict],
+    resolved_question: str | None = None,
+    earlier_topic: str | None = None,
+):
     """Build a grounded RAG prompt.
 
     `sources` is one entry per distinct document in the context:
@@ -44,6 +153,21 @@ def build_prompt(question: str, sources: list[dict]):
     by document before they get here, so the model sees whole documents to
     cite rather than being asked to reason about chunk boundaries it has no
     reason to care about.
+
+    `resolved_question` is the rewritten query retrieval searched on, included
+    so that a referential follow-up has a referent.
+
+    Retrieval was already history-aware and generation was not: the rewriter
+    resolves "your previous answer" into something searchable, the right
+    chunks come back, and then the model is handed the unresolved question
+    with no conversation attached. Asked for the evidence behind an answer it
+    cannot see, it correctly reported that the context did not answer the
+    question -- a refusal produced by a resume that contained the evidence.
+
+    Passed alongside the original rather than replacing it. Rewrites drift;
+    one that wandered from a job description onto a resume is what
+    `tests/test_search_service.py` pins. Answering a drifted question would
+    trade a loud, honest failure for a quiet, plausible wrong answer.
     """
 
     blocks = "\n\n".join(
@@ -52,6 +176,15 @@ def build_prompt(question: str, sources: list[dict]):
     )
 
     identifiers = ", ".join(source["id"] for source in sources)
+
+    # The rewrite first, because it resolves the question itself rather than
+    # merely naming its subject. The earlier turn is the fallback for when it
+    # resolved nothing -- never both, so the prompt carries one account of
+    # what the question refers to, not two that could disagree.
+    resolved_block = _resolved_question_block(question, resolved_question)
+
+    if not resolved_block:
+        resolved_block = _earlier_topic_block(earlier_topic, question)
 
     prompt = f"""
 You are WorkMind, an AI Enterprise Knowledge Assistant.
@@ -65,7 +198,15 @@ STRICT RULES:
 2. If the answer is present anywhere in the context, answer the question.
 3. Do not require the context to contain the exact wording of the question.
 4. Use semantic understanding to connect the question with relevant information.
-5. You may combine information from multiple parts of the context.
+5. You may combine information from multiple parts of the context, but only
+   when those parts describe the same subject. A technology, model,
+   database, framework, chunk size, or configuration value stated for one
+   project, role, or document belongs to that one alone. Never attribute it
+   to another, and never fill a gap in one subject's description with a
+   detail taken from a different subject. If the context does not state a
+   detail for the subject being asked about, say so rather than supplying
+   the nearest equivalent from elsewhere. When the question compares two
+   subjects, answer for each separately and keep their details apart.
 6. Do not add facts from your own knowledge.
 7. Do not invent qualifications, requirements, experience, or details.
 8. If the context genuinely does not contain enough information to answer,
@@ -98,7 +239,7 @@ DOCUMENT CONTEXT:
 
 USER QUESTION:
 {question}
-
+{resolved_block}
 ANSWER:
 """
 

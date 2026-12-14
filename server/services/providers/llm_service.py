@@ -88,6 +88,23 @@ def generate_response(messages, name: str = "llm-call"):
         response = client.chat.completions.create(
             model="openai/gpt-oss-20b",
             messages=messages,
+            # Nothing set this before, so every call here ran at the API
+            # default of 1.0 -- four of the five calls a grounded turn makes.
+            # Three of them build the search: the rewrite, the multi-query
+            # expansion and the hypothetical document. Sampled afresh each
+            # time, they produced different queries for the same question,
+            # which is why a question could find nothing and then find the
+            # answer when it was asked again.
+            #
+            # The fifth is the answer itself, where the variance showed up as
+            # details drifting between projects and as a SOURCES line that was
+            # sometimes malformed -- and a malformed declaration falls back to
+            # citing every retrieved document, which is how a question about
+            # one document came to cite another.
+            #
+            # The planner has always run at 0. This makes the rest of the
+            # pipeline agree with it.
+            temperature=0,
             max_tokens=LLM_MAX_TOKENS,
             # Asks OpenRouter to return token usage, which Langfuse needs to
             # report token counts and cost. Without it a trace shows the

@@ -152,6 +152,33 @@ def _group_by_document(documents, metadatas):
     return sources, source_map
 
 
+def _earlier_question(history) -> str | None:
+    """The most recent question the user asked before this one.
+
+    The fallback referent for a question that is nothing but a reference, used
+    when the rewrite resolved nothing. See _earlier_topic_block.
+
+    User turns only. An assistant turn is model output, and feeding it back
+    into the grounded prompt would let one answer become the evidence for the
+    next. Messages carry `role` and `content`, and a history entry missing
+    either is skipped rather than guessed at.
+    """
+
+    if not history:
+        return None
+
+    for message in reversed(history):
+        if getattr(message, "role", None) != "user":
+            continue
+
+        content = getattr(message, "content", None)
+
+        if content and content.strip():
+            return content
+
+    return None
+
+
 def search_documents(
     query: str,
     history=None,
@@ -347,43 +374,56 @@ def search_documents(
         # inert on this content today (unbounded logits, measured at -11.5 to
         # -11.0 against a 0.1 floor), so this changes nothing yet; it stops
         # being a latent discard if the floor is ever retuned.
-        final_documents = rerank_documents(
+        reranked = rerank_documents(
             query=query,
             documents=hybrid_documents,
             top_k=CONTEXT_CHUNKS,
             min_score=0.1,
         )
 
-        # The cross-encoder's floor can reject every candidate, including ones
-        # the distance filter accepted. Its scores are unbounded logits, not
-        # probabilities, so a fixed floor is not comparable across content --
-        # measured scores for a correctly retrieved document ran from -11.5 to
-        # -11.0, far below 0.1. Dropping a good semantic match because a
-        # secondary ranking signal scored it low leaves the user with "nothing
-        # found" while the answer sits in the store.
-        if not final_documents:
-            logger.debug(
-                "Reranking returned nothing; falling back to the nearest of "
-                "%d semantic matches",
-                len(filtered_documents),
+        # Reranking orders the context. It is not allowed to shrink it.
+        #
+        # The cross-encoder's scores are unbounded logits, not probabilities,
+        # so a fixed floor of 0.1 is not comparable across content -- measured
+        # scores for a correctly retrieved document ran from -11.5 to -11.0.
+        # Whatever that floor admits is therefore close to arbitrary, and
+        # until now it decided how much context the model got.
+        #
+        # The empty case was already handled. The partial one was not, and it
+        # is the worse of the two: two or three chunks squeaking over the
+        # floor replaced the seven the distance filter had accepted, so the
+        # model was asked to answer from a fragment of what retrieval found.
+        # A question would fail, and the same question asked again after a
+        # restart -- no upload yet, so no BM25 index, so this branch skipped
+        # entirely -- would answer correctly from the full seven. That is the
+        # intermittency: whether retrieval worked depended on whether anyone
+        # had uploaded a document since the process started.
+        #
+        # So the reranked chunks lead, and the rest of the budget is filled
+        # from distance order. Nothing the distance filter accepted is
+        # discarded while a slot remains, and the ranking signal still decides
+        # what the model reads first. Reranking everything -> unchanged.
+        # Reranking nothing -> pure distance order, which is what the old
+        # fallback did.
+        #
+        # By distance, not by the order they were encountered: the lists above
+        # are built in dict-insertion order across several searches. Sorting
+        # indices keeps document, metadata and distance aligned, and Python's
+        # sort is stable, so equal distances keep their original relative
+        # order instead of comparing document text.
+        final_documents = list(
+            dict.fromkeys(
+                reranked
+                + [filtered_documents[index] for index in by_distance]
             )
-
-            # By distance, not by the order they were encountered. The lists
-            # above are built in dict-insertion order across the searches, so
-            # slicing them took whichever chunks happened to come back first.
-            #
-            # Sorting indices keeps document, metadata and distance aligned,
-            # and Python's sort is stable, so equal distances keep their
-            # original relative order instead of comparing document text.
-            final_documents = [
-                filtered_documents[index]
-                for index in by_distance[:CONTEXT_CHUNKS]
-            ]
+        )[:CONTEXT_CHUNKS]
 
         logger.debug(
-            "Hybrid search: %d semantic + %d BM25 -> %d after reranking",
+            "Hybrid search: %d semantic + %d BM25 -> %d reranked -> %d in "
+            "context",
             len(filtered_documents),
             len(bm25_results),
+            len(reranked),
             len(final_documents),
         )
 
@@ -501,9 +541,24 @@ def search_documents(
         len(sources),
     )
 
+    # The question as asked, plus the form retrieval actually searched on.
+    #
+    # Only the original was sent before, which left a referential follow-up
+    # with no referent: the rewrite resolved "your previous answer" well
+    # enough to retrieve the right chunks, and the model then received the
+    # unresolved wording and no conversation. build_prompt keeps the original
+    # authoritative and drops the resolved form when it adds nothing.
+    #
+    # Gated on there being earlier turns at all. The rewriter rephrases every
+    # question, not only referential ones, so without this the prompt would
+    # tell the model that a first-turn question "refers back to earlier turns
+    # in this conversation" when there are none -- a falsehood stated to a
+    # model that has ignored a conditional instruction four times here.
     prompt = build_prompt(
         query,
         sources,
+        resolved_question=rewritten_query if history else None,
+        earlier_topic=_earlier_question(history),
     )
 
     return {

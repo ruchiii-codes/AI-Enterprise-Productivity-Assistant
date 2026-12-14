@@ -602,8 +602,19 @@ def test_a_primary_chunk_already_present_is_still_promoted_to_the_front(
 
     assert result["documents"][0] == JD_HEADER
 
-    # Everything else keeps the ranker's order behind it.
-    assert result["documents"] == [JD_HEADER, RESUME_ROLE, RESUME_SKILLS]
+    # Everything else keeps the ranker's order behind it, and the chunk the
+    # ranker left out fills the slot still going spare. This assertion used
+    # to end at RESUME_SKILLS, when reranking was allowed to shrink the
+    # context: three picks meant three chunks, and RESUME_EDUCATION was
+    # discarded despite having passed the distance filter. Reranking now
+    # orders the context rather than trimming it, so it is topped up to the
+    # budget from distance order -- see the hybrid branch in search_service.
+    assert result["documents"] == [
+        JD_HEADER,
+        RESUME_ROLE,
+        RESUME_SKILLS,
+        RESUME_EDUCATION,
+    ]
 
 
 def test_the_reserved_slot_introduces_no_duplicate(monkeypatch, drifted):

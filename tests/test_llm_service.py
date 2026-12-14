@@ -154,3 +154,39 @@ def test_an_empty_summary_reaches_the_no_information_message(monkeypatch):
         "answer": "No relevant information found.",
         "sources": [],
     }
+
+
+# ------------------------------------------------------------ determinism
+
+
+def test_the_sampling_temperature_is_pinned(reply):
+    """Unset, this ran at the API default of 1.0.
+
+    Three of the calls routed through here build the document search -- the
+    rewrite, the multi-query expansion and the hypothetical document -- so a
+    sampled result meant different queries for the same question, and a
+    question that found nothing could find the answer on a second attempt.
+    """
+    calls = reply("anything")
+
+    generate_response("a question")
+
+    assert calls[0]["temperature"] == 0
+
+
+def test_every_call_through_here_is_pinned_whatever_its_name(reply):
+    """One place sets it, so no caller can be left sampling by accident."""
+    calls = reply("anything")
+
+    for name in ("rewrite", "multi-query", "hyde", "answer"):
+        generate_response("a question", name=name)
+
+    assert [call["temperature"] for call in calls] == [0, 0, 0, 0]
+
+
+def test_pinning_the_temperature_left_the_token_budget_alone(reply):
+    calls = reply("anything")
+
+    generate_response("a question")
+
+    assert calls[0]["max_tokens"] == llm_service.LLM_MAX_TOKENS
