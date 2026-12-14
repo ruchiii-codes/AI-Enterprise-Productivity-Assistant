@@ -747,6 +747,27 @@
 
 .message-content {
   max-width: 680px;
+
+  /* The other half of the mobile overflow, and the structural half.
+
+     .message-row is a flex container, so this is a flex item, and a flex
+     item's `min-width` defaults to `auto` -- meaning it refuses to shrink
+     below its content's intrinsic minimum width. One long unbreakable token
+     anywhere inside it (a bare URL, a hostname in inline code, a long
+     identifier) sets that minimum, the item grows past the 375px row, and
+     `.chat-messages { overflow-x: hidden }` clips whatever sticks out. The
+     text could neither wrap nor scroll, because the box it lived in had
+     already decided it was wider than the screen.
+
+     The table escaped this: `overflow-x: auto` makes the wrapper its own
+     scroll container, whose min-content contribution is zero, so it never
+     inflated the item. Prose had no such box, which is exactly why the table
+     scrolled correctly while the section under it was cut off.
+
+     min-width: 0 lets the item shrink to the row; overflow-wrap below then
+     decides where the long token breaks. Both are needed -- the wrap rule
+     alone cannot act inside a box that will not narrow. */
+  min-width: 0;
 }
 
 
@@ -782,6 +803,26 @@
   color: var(--wm-text-secondary);
   font-size: 13px;
   line-height: 1.7;
+
+  /* Prose wraps. It does not scroll.
+
+     Set here rather than on each of p, li and h1-h4 because overflow-wrap
+     inherits, so one declaration covers every block the renderer can emit --
+     including ones not styled individually, which is what a future Markdown
+     feature would arrive as.
+
+     `break-word` rather than `anywhere`: both break a token that does not
+     fit, but `anywhere` also shrinks the element's own min-content size,
+     which would let a narrow column break ordinary words it had room for.
+     With min-width: 0 on the flex item above, the box already narrows, so
+     the weaker rule is the correct one -- it breaks only the token that
+     genuinely cannot fit, and leaves normal sentences alone.
+
+     Horizontal scrolling is deliberately reserved for the two things whose
+     shape carries meaning: tables (.message-table-scroll) and code blocks
+     (pre). Wrapping a line of code changes what it says; wrapping a sentence
+     does not. */
+  overflow-wrap: break-word;
 }
 
 .message-markdown p {
@@ -852,6 +893,14 @@
 .message-markdown a {
   color: var(--wm-accent);
   text-decoration: none;
+
+  /* `anywhere`, not `break-word`, and only here. remark-gfm autolinks bare
+     URLs, so a link's text is often the URL itself -- one token with no
+     space in it that `break-word` will break only at the very end of a line,
+     leaving a ragged gap the width of the whole URL. A URL has no word
+     boundaries worth preserving, so breaking it at any character is both
+     safe and what reads best. */
+  overflow-wrap: anywhere;
 }
 
 .message-markdown a:hover {
@@ -879,6 +928,13 @@
 
   font-family: monospace;
   font-size: 12px;
+
+  /* The most common long token in these answers, and the one that was
+     actually cutting the Example section off: an inline span holding a
+     hostname, a path or a settings key -- `workmind-api.ap-south-1.
+     elasticbeanstalk.com` is 44 characters with nothing to break on.
+     `anywhere` for the same reason as links. */
+  overflow-wrap: anywhere;
 }
 
 .message-markdown pre {
@@ -904,6 +960,14 @@
 
   font-size: 11px;
   line-height: 1.6;
+
+  /* Undoes the inline-code and prose wrap rules inside a fenced block. A
+     code block scrolls (pre sets overflow-x: auto); it must not wrap, because
+     a break inserted into a line of code changes what the line says. `pre`
+     keeps white-space: pre, which already suppresses wrapping, so this is
+     belt and braces against a future white-space change rather than a fix
+     for anything visible today. */
+  overflow-wrap: normal;
 }
 
 .message-markdown hr {
@@ -1451,6 +1515,14 @@
   color: var(--wm-text-secondary);
 
   font-size: 9px;
+
+  /* Not Markdown, but the same clipping for the same reason: a citation chip
+     is a flex item holding a filename, and a filename is one unbreakable
+     token -- "Alex_Morgan_AI_Engineer_Resume.pdf" has no spaces in it. The
+     list wraps chips onto new lines, which does nothing for a single chip
+     that is itself wider than the column. */
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* ================= CONVERSATION SEARCH ================= */
