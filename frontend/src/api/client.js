@@ -10,7 +10,11 @@
  * page with no way back to login.
  */
 
-import { API_BASE_URL, TOKEN_STORAGE_KEY } from "../config/env";
+import {
+  API_BASE_URL,
+  MAX_UPLOAD_LABEL,
+  TOKEN_STORAGE_KEY,
+} from "../config/env";
 
 /** An HTTP error carrying the backend's status and `detail` message. */
 export class ApiError extends Error {
@@ -128,12 +132,34 @@ export async function request(
     }
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    method,
-    headers,
-    body: requestBody,
-    signal,
-  });
+  let response;
+
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method,
+      headers,
+      body: requestBody,
+      signal,
+    });
+  } catch (networkError) {
+    // fetch rejects for everything that happened below HTTP: the request
+    // never left, the host was unreachable, or -- the case that sent us
+    // here -- a response arrived but the browser refused to let us read it
+    // because it carried no CORS headers. nginx's own 413 for an oversized
+    // upload is exactly that, which is why "Failed to fetch" was being shown
+    // where the limit should have been.
+    //
+    // An abort is the caller's own doing and must stay distinguishable, so it
+    // is re-thrown untouched rather than relabelled as a network failure.
+    if (networkError?.name === "AbortError") {
+      throw networkError;
+    }
+
+    throw new ApiError(
+      "Could not reach the server. Check your connection and try again.",
+      0
+    );
+  }
 
   if (response.status === 401 && auth) {
     // The token is missing, expired, or invalid. Tear down auth state so the
@@ -147,6 +173,16 @@ export async function request(
     throw new ApiError(
       await extractErrorMessage(response, "Your session has expired."),
       401
+    );
+  }
+
+  // A 413 that did reach us with CORS headers attached. Its body is nginx's
+  // HTML error page, not our JSON, so `detail` would never be found and the
+  // caller's generic fallback would be shown instead of the limit.
+  if (response.status === 413) {
+    throw new ApiError(
+      `That file is too large. The upload limit is ${MAX_UPLOAD_LABEL}.`,
+      413
     );
   }
 

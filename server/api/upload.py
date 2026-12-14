@@ -12,6 +12,7 @@ from server.auth.dependencies import get_current_user
 from server.db.base import get_db
 from server.db.models import Conversation, Document, User
 from server.services.rag.document_processor import process_document
+from server.services.rag.errors import InvalidDocument
 
 router = APIRouter(
     prefix="/upload",
@@ -53,11 +54,23 @@ async def upload_pdf(
         )
 
     # Process the document
-    result = process_document(
-        file=file,
-        user_id=current_user.id,
-        conversation_id=conversation_id,
-    )
+    #
+    # 400, not 500. An empty, truncated or text-free PDF is a problem with the
+    # file the user chose, and the server behaved correctly in refusing it --
+    # but every one of these used to escape as an unhandled exception, so the
+    # user was shown a server error for a file they could simply replace.
+    try:
+        result = process_document(
+            file=file,
+            user_id=current_user.id,
+            conversation_id=conversation_id,
+        )
+
+    except InvalidDocument as invalid:
+        raise HTTPException(
+            status_code=400,
+            detail=invalid.detail,
+        )
 
     # Save document ownership
     document = Document(
