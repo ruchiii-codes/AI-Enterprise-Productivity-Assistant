@@ -8,6 +8,7 @@ from googleapiclient.discovery import build
 from server.config import settings
 from server.db.base import SessionLocal
 from server.db.models import GmailConnection
+from server.services.integrations.errors import IntegrationNotConnected
 
 GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -31,9 +32,7 @@ def get_gmail_service(user_id: int):
         )
 
         if not connection:
-            raise ValueError(
-                "Gmail is not connected for this WorkMind user."
-            )
+            raise IntegrationNotConnected("Gmail")
 
         credentials = Credentials(
             token=connection.access_token,

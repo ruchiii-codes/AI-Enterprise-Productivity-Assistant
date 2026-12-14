@@ -2,6 +2,7 @@ import requests
 
 from server.db.base import SessionLocal
 from server.db.models import GitHubConnection
+from server.services.integrations.errors import IntegrationNotConnected
 
 BASE_URL = "https://api.github.com"
 
@@ -22,9 +23,7 @@ def get_github_headers(user_id: int):
         )
 
         if not connection:
-            raise ValueError(
-                "GitHub is not connected for this WorkMind user."
-            )
+            raise IntegrationNotConnected("GitHub")
 
         return {
             "Authorization": f"Bearer {connection.access_token}",

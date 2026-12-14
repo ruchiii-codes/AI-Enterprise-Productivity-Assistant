@@ -9,6 +9,7 @@ previous implementation.
 """
 
 import logging
+import re
 
 from fastapi import HTTPException
 from langfuse import observe, propagate_attributes
@@ -31,6 +32,7 @@ from server.services.conversations.message_service import (
     add_message,
     get_recent_messages,
 )
+from server.services.integrations.errors import IntegrationNotConnected
 from server.services.providers.llm_service import (
     format_tool_response,
     generate_response,
@@ -52,6 +54,135 @@ RETRIEVAL_SYSTEM_PROMPT = (
 )
 
 
+# Fenced blocks and inline spans, captured so re.split returns them intact.
+# Non-greedy, so consecutive fences do not swallow the prose between them.
+_CODE_SEGMENT = re.compile(
+    r"(```.*?```|~~~.*?~~~|`[^`\n]*`)",
+    re.DOTALL,
+)
+
+# A line break the model wrote, in any of the forms it writes one.
+#
+# `<br>`, `<br/>` and `<br />` were the only forms matched at first, and long
+# table answers came back with visible tags again because the model does not
+# restrict itself to those three. Two more turned up:
+#
+#   </br>        A closing tag for a void element. It is not valid HTML and it
+#                means nothing, but models emit it -- often as `<br></br>`,
+#                where the opening half was converted and the closing half was
+#                left sitting in the text.
+#
+#   &lt;br&gt;   The tag, HTML-escaped. This is the one that reads exactly as
+#                the reported symptom: react-markdown renders the entities
+#                back to the characters "<br>", so the user sees a literal tag
+#                that no search for "<br>" in the answer would ever find.
+#
+# Hence `<` or `&lt;`, an optional slash on either side of the name, and `>`
+# or `&gt;`. The two spellings are deliberately not required to agree -- a
+# half-escaped `<br&gt;` is nobody's intention and converting it costs
+# nothing.
+#
+# An attribute still stops it: `<br class="x">` does not match, because after
+# the name only whitespace and an optional slash may precede the close. That
+# keeps the pattern from swallowing a tag it has not understood.
+_BREAK_TAG = re.compile(
+    r"(?:<|&lt;)\s*/?\s*br\s*/?\s*(?:>|&gt;)",
+    re.IGNORECASE,
+)
+
+# A run of breaks, taken together, so that a cell holding "a<br><br>b" yields
+# one separator rather than two. In prose a run is left to _BREAK_TAG, where
+# two breaks correctly become the blank line that starts a new paragraph.
+_BREAK_RUN = re.compile(
+    r"(?:(?:<|&lt;)\s*/?\s*br\s*/?\s*(?:>|&gt;)\s*)+",
+    re.IGNORECASE,
+)
+
+# A table row: a line whose first non-space character is a pipe. Matched by
+# line rather than by parsing the table, because the only decision being made
+# is which replacement to use -- a false positive costs a comma, not a row.
+_TABLE_ROW = re.compile(r"^\s*\|")
+
+# What a break becomes inside a cell. Cells carry lists far more often than
+# sentences -- "FastAPI<br>React<br>pgvector" -- and a comma reads as the
+# list it was.
+_CELL_SEPARATOR = ", "
+
+
+def _normalise_table_row(row: str) -> str:
+    """Replace breaks in a table row without ending the row.
+
+    A GFM row is one line. Turning its <br> into a newline splits the row
+    into fragments, and the renderer reads each fragment as a row of its
+    own: a table with a visible tag becomes a shredded table. Within a row
+    the break therefore becomes a separator instead.
+
+    Without rehype-raw in the client there is no way to render a real line
+    break inside a cell, so a separator is not a compromise on the way to
+    something better -- it is the whole of what Markdown can express here.
+    """
+
+    def separator(match: "re.Match[str]") -> str:
+        before = row[: match.start()].rstrip()
+        after = row[match.end():].lstrip()
+
+        # At a cell boundary the separator would be punctuation with nothing
+        # on one side of it: "| FastAPI, |". A space keeps the cell clean.
+        if (
+            not before
+            or not after
+            or before.endswith("|")
+            or after.startswith("|")
+        ):
+            return " "
+
+        return _CELL_SEPARATOR
+
+    return _BREAK_RUN.sub(separator, row)
+
+
+def _normalise_prose(text: str) -> str:
+    """Convert breaks line by line, so that table rows keep their shape."""
+
+    return "\n".join(
+        _normalise_table_row(line)
+        if _TABLE_ROW.match(line)
+        else _BREAK_TAG.sub("\n", line)
+        for line in text.split("\n")
+    )
+
+
+def _normalise_formatting(answer: str) -> str:
+    """Turn HTML line breaks into real ones, leaving code alone.
+
+    Answers arrive with <br> in them often enough to matter, and
+    react-markdown escapes raw HTML rather than rendering it, so the reader
+    saw the characters "<br>" sitting in the middle of a sentence.
+
+    Done here rather than asked for in the prompt. Rule 12 already asks for
+    Markdown and the model does not reliably comply -- the same pattern as
+    the routing and attribution instructions it has ignored. Rendering the
+    HTML in the client instead would mean putting model output through the
+    DOM, which buys a line break at the price of an injection surface.
+
+    Code is exempt: "how do I force a line break in HTML" is a question this
+    assistant can legitimately be asked, and rewriting the <br> inside the
+    answer's code block would destroy the answer. An unterminated fence is
+    not treated as code, since there is no way to tell where it would end.
+
+    Table rows are exempt from the newline, though not from the conversion:
+    see _normalise_table_row.
+    """
+
+    # One capturing group, so split alternates: prose, code, prose, code...
+    segments = _CODE_SEGMENT.split(answer)
+
+    for index in range(0, len(segments), 2):
+        segments[index] = _normalise_prose(segments[index])
+
+    return "".join(segments)
+
+
 def _attribute_sources(answer: str, results):
     """Strip the model's source declaration and resolve it to citations.
 
@@ -70,6 +201,14 @@ def _attribute_sources(answer: str, results):
 
     retrieved = results.get("metadatas") or [] if results else []
     source_map = results.get("source_map") or {} if results else {}
+
+    # Before the declaration is read, not after. The SOURCES pattern is
+    # anchored to the end of the answer, so a trailing <br> would hide the
+    # line from it and send a perfectly good declaration down the fallback
+    # path -- citing every retrieved document for an answer that had just
+    # named the one it used. It also lets a refusal that arrives with a
+    # trailing break still match NOT_FOUND_RESPONSE exactly.
+    answer = _normalise_formatting(answer)
 
     answer, declared = parse_declared_sources(answer, source_map.keys())
 
@@ -245,6 +384,27 @@ def _handle_chat(
         except HTTPException:
             raise
 
+        # Before the generic handler below, because this one the user can
+        # actually fix. A disconnected integration is not a fault: the request
+        # was well formed and the service is healthy, the OAuth connection is
+        # simply gone -- revoked, expired, or disconnected on purpose a moment
+        # earlier. It used to arrive as a ValueError, fall into `except
+        # Exception`, and be reported as "Unable to complete that request
+        # right now. Please try again.", which is both wrong and useless:
+        # trying again cannot reconnect anything.
+        #
+        # 400 rather than 503. There is nothing temporarily unavailable here,
+        # and a 503 invites the client to retry.
+        except IntegrationNotConnected as not_connected:
+            logger.info(
+                "Integration not connected: %s", not_connected.provider
+            )
+
+            raise HTTPException(
+                status_code=400,
+                detail=not_connected.detail,
+            )
+
         except Exception:
             logger.exception("Orchestrator failed for route=%s", route.value)
 
@@ -329,6 +489,17 @@ def _handle_chat(
                     result=answer,
                     question=chat_request.question,
                 )
+
+            # This branch returns without passing through _attribute_sources,
+            # which is where the grounded, degraded and direct-LLM routes get
+            # their formatting normalised. A summary is raw generate_response
+            # output, and the tool route carries model-written text too -- the
+            # Gmail summaries reach the user through format_tool_response. Both
+            # were showing the reader the same literal tags.
+            #
+            # After format_tool_response rather than before, so that the
+            # templates and the model text it wraps are both covered.
+            answer = _normalise_formatting(answer)
 
             add_message(
                 db=db,

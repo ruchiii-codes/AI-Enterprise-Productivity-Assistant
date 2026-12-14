@@ -7,6 +7,7 @@ from googleapiclient.discovery import build
 from server.config import settings
 from server.db.base import SessionLocal
 from server.db.models import CalendarConnection
+from server.services.integrations.errors import IntegrationNotConnected
 
 
 def get_calendar_service(user_id):
@@ -20,9 +21,7 @@ def get_calendar_service(user_id):
         )
 
         if not connection:
-            raise ValueError(
-                "Google Calendar is not connected for this user."
-            )
+            raise IntegrationNotConnected("Google Calendar")
 
         credentials = Credentials(
             token=connection.access_token,
