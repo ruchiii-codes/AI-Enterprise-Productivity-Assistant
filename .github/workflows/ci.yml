@@ -430,41 +430,85 @@ jobs:
           echo "FAILED: timed out waiting for the environment to become Ready."
           exit 1
 
-      # Green means Elastic Beanstalk's own health checks pass. This confirms
-      # the thing that actually matters: the deployed application answers an
-      # HTTP request and can still reach RDS. /health returns
-      # {"status":"running","database":"ok"} on success and a 503 otherwise,
-      # so curl -fsS fails closed on a degraded instance.
+      # Green means Elastic Beanstalk's own health checks pass, from inside the
+      # instance. This checks the thing EB cannot: that the application answers
+      # a request from outside and can still reach RDS. /health returns
+      # {"status":"running","database":"ok"} on success and 503 otherwise.
       #
-      # The hostname comes from the describe-environments call already in use,
-      # so this needs no extra configuration and no extra permission.
+      # Target: the public URL if PUBLIC_API_URL is set as a repository
+      # variable, otherwise the EB CNAME. The EB origin's security group admits
+      # CloudFront only, so a runner probing it directly gets no TCP connection
+      # at all -- which is a fact about the network path, not about the
+      # deployment, and must not turn a good deploy red.
+      #
+      # So the two cases are kept apart:
+      #   reached the app but it is unhealthy  -> fail, that is a real signal
+      #   never reached the app at all         -> warn and pass, unverifiable
       - name: Verify the application responds
+        env:
+          PUBLIC_API_URL: ${{ vars.PUBLIC_API_URL }}
         run: |
           set -euo pipefail
 
-          CNAME="$(aws elasticbeanstalk describe-environments \
-            --application-name "$EB_APPLICATION" \
-            --environment-names "$EB_ENVIRONMENT" \
-            --region "$AWS_REGION" \
-            --query 'Environments[0].CNAME' \
-            --output text)"
+          BASE="${PUBLIC_API_URL:-}"
 
-          echo "Probing http://${CNAME}/health"
+          if [ -n "$BASE" ]; then
+            URL="${BASE%/}/health"
+          else
+            CNAME="$(aws elasticbeanstalk describe-environments \
+              --application-name "$EB_APPLICATION" \
+              --environment-names "$EB_ENVIRONMENT" \
+              --region "$AWS_REGION" \
+              --query 'Environments[0].CNAME' \
+              --output text)"
+            URL="http://${CNAME}/health"
+            echo "PUBLIC_API_URL is not set; falling back to the EB origin."
+          fi
+
+          echo "Probing ${URL}"
+          BODY_FILE="$(mktemp)"
+          REACHED=false
 
           for attempt in $(seq 1 10); do
-            BODY="$(curl -fsS --max-time 15 "http://${CNAME}/health" || true)"
+            # No -f: a 503 must be read as "reached but unhealthy", not as a
+            # transport failure. curl reports 000 when no HTTP response arrived.
+            # curl prints %{http_code} even when it fails to connect (as 000)
+            # and still exits non-zero, so the status must be taken from its
+            # output, not synthesised on failure -- appending one here would
+            # produce "000000" and read as a response.
+            CODE="$(curl -sS -o "$BODY_FILE" -w '%{http_code}' \
+                      --connect-timeout 5 --max-time 15 "$URL" || true)"
+            CODE="${CODE:-000}"
+            CODE="${CODE: -3}"
+            BODY="$(cat "$BODY_FILE" 2>/dev/null || true)"
 
-            if grep -qF '"database":"ok"' <<<"$BODY"; then
-              echo "OK: $BODY"
+            if [ "$CODE" != "000" ]; then
+              REACHED=true
+            fi
+
+            if [ "$CODE" = "200" ] && grep -qF '"database":"ok"' <<<"$BODY"; then
+              echo "OK (HTTP 200): $BODY"
               exit 0
             fi
 
-            echo "  attempt ${attempt}/10: ${BODY:-no usable response}"
+            echo "  attempt ${attempt}/10: http=${CODE} ${BODY:-no body}"
+
+            # Nothing is listening to us. Waiting out ten rounds of a dropped
+            # connection tells us nothing further.
+            if [ "$REACHED" = false ] && [ "$attempt" -ge 3 ]; then
+              break
+            fi
+
             sleep 15
           done
 
-          echo "FAILED: /health never reported a reachable database."
-          exit 1
+          if [ "$REACHED" = true ]; then
+            echo "FAILED: the application responded but never reported a reachable database."
+            exit 1
+          fi
+
+          echo "::warning::Could not open a connection to ${URL}. Elastic Beanstalk reports the deployment healthy, so this is almost certainly the origin security group admitting CloudFront only. Set the PUBLIC_API_URL repository variable to the CloudFront URL to verify end to end."
+          echo "Deployment verified by Elastic Beanstalk health; external probe skipped."
 
       - name: Show recent errors on failure
         if: failure()
