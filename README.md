@@ -1,8 +1,41 @@
 # WorkMind – AI Enterprise Productivity Assistant
 
+[![CI](https://github.com/ruchiii-codes/AI-Enterprise-Productivity-Assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/ruchiii-codes/AI-Enterprise-Productivity-Assistant/actions/workflows/ci.yml)
+
 WorkMind is an AI-powered productivity assistant that brings document intelligence, conversational memory, and productivity tools into one workspace.
 
 It combines RAG, agent-based routing, and integrations with Gmail, Google Calendar, and GitHub to let users ask questions and perform tasks using natural language.
+
+**[Live demo](https://main.d2mxtlhcn93mnr.amplifyapp.com)** · [Architecture](docs/architecture.md) · [Deployment](docs/deployment.md)
+
+---
+
+## Live Demo
+
+WorkMind runs on AWS at
+**[main.d2mxtlhcn93mnr.amplifyapp.com](https://main.d2mxtlhcn93mnr.amplifyapp.com)**.
+
+Sign up with any email address — a verification link arrives immediately, and
+the account is ready to use. Upload a PDF, then ask a question about it to see
+retrieval and citations in action.
+
+<!--
+  DEMO ACCOUNT -- uncomment once the account exists (see the README checklist
+  in the project notes). Use a password that protects nothing else.
+
+| | |
+|---|---|
+| Email | `demo@example.com` |
+| Password | `your-throwaway-password` |
+
+  Anything uploaded to the demo account is visible to anyone who signs in with it.
+-->
+
+<!--
+  SCREENSHOT -- drop a PNG at docs/images/rag-answer.png and uncomment:
+
+![A grounded answer with its source citations](docs/images/rag-answer.png)
+-->
 
 ---
 
