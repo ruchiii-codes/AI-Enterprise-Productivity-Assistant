@@ -4,10 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
-  # A manual re-deploy of main, with no code change: recovering from a
-  # rolled-back version, or exercising the pipeline itself. It still passes
-  # through the production approval gate and the same OIDC role.
+  # A manual run. By default it only runs the checks, exactly as a push would.
+  # Tick force_deploy to deploy main even when no backend file changed --
+  # recovering from a rolled-back version, or exercising the pipeline itself.
+  # It still passes through the production approval gate and the same OIDC
+  # role; the box only decides whether the deploy job is reached.
   workflow_dispatch:
+    inputs:
+      force_deploy:
+        description: "Deploy to production even if no backend files changed"
+        type: boolean
+        default: false
 
 # Read-only by default. The deploy job raises its own permissions to include
 # id-token: write, which is what lets it exchange a GitHub OIDC token for
@@ -100,17 +107,20 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORCE_DEPLOY: ${{ inputs.force_deploy }}
           PUSH_BASE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          # A manual run is an explicit request to deploy whatever main holds,
-          # so there is nothing to compare against.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+          # force_deploy is an explicit request to deploy whatever main holds,
+          # so there is nothing to compare against. A manual run WITHOUT it
+          # falls through and is filtered on its diff like any other run --
+          # the default must not be "redeploy production".
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${FORCE_DEPLOY:-false}" = "true" ]; then
             echo "backend=true" >> "$GITHUB_OUTPUT"
-            echo "Manual run; treating this as a backend change."
+            echo "Manual run with force_deploy; treating this as a backend change."
             exit 0
           fi
 
