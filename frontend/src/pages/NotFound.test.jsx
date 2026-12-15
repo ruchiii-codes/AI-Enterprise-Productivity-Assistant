@@ -48,7 +48,7 @@ describe("NotFound", () => {
     globalThis.fetch.mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ id: 1, username: "ruchika", email: "r@example.com" }),
+      json: async () => ({ id: 1, username: "testuser", email: "r@example.com" }),
       text: async () => JSON.stringify({ id: 1 }),
     });
 
