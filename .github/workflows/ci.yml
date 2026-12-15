@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only by default. The deploy job raises its own permissions to include
+# id-token: write, which is what lets it exchange a GitHub OIDC token for
+# short-lived AWS credentials. No AWS access key exists in this repository,
+# in its secrets, or on the runner.
+permissions:
+  contents: read
+
 jobs:
   backend:
     name: Backend (lint + tests)
@@ -59,3 +66,365 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  # ---------------------------------------------------------------------
+  # Does this change reach the backend image at all?
+  #
+  # Every deployment is a production outage: the environment is single
+  # instance with the All-at-Once policy, and Elastic Beanstalk builds the
+  # image ON the instance. So a README or frontend commit must not restart
+  # the backend.
+  #
+  # Done with git rather than a third-party action on purpose. This workflow
+  # holds AWS access, and every additional action is another supply chain to
+  # trust for the sake of a dozen lines.
+  # ---------------------------------------------------------------------
+  changes:
+    name: Detect backend changes
+    runs-on: ubuntu-latest
+
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The diff needs history; the default shallow clone has none.
+          fetch-depth: 0
+
+      - name: Compare against the base commit
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BASE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="$PR_BASE"
+          else
+            BASE="$PUSH_BASE"
+          fi
+
+          # A new branch, or a force push, reports an all-zero SHA that is not
+          # a real commit. Fall back to the first parent so the comparison
+          # still means something instead of erroring.
+          if [ -z "$BASE" ] \
+             || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            BASE="$(git rev-parse "${HEAD_SHA}~1" 2>/dev/null || echo "$HEAD_SHA")"
+          fi
+
+          echo "Comparing $BASE..$HEAD_SHA"
+          CHANGED="$(git diff --name-only "$BASE" "$HEAD_SHA")"
+          echo "$CHANGED"
+
+          # Exactly the paths the Dockerfile copies, plus the EB platform
+          # configuration. Keep this list in step with the bundle built in the
+          # deploy job below -- they describe the same set from two angles.
+          PATTERN='^(Dockerfile|docker-entrypoint\.sh|requirements\.txt|alembic\.ini|\.dockerignore)$'
+          PATTERN="$PATTERN"'|^(server|alembic|\.platform)/'
+          PATTERN="$PATTERN"'|^data/(evaluation_questions|agent_evaluation_questions)\.json$'
+
+          if printf '%s\n' "$CHANGED" | grep -qE "$PATTERN"; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "Backend files changed."
+          else
+            echo "backend=false" >> "$GITHUB_OUTPUT"
+            echo "No backend files changed; deployment will be skipped."
+          fi
+
+  # ---------------------------------------------------------------------
+  # Build the image before production has to.
+  #
+  # Elastic Beanstalk builds on the instance, so a broken Dockerfile or an
+  # unresolvable pin currently surfaces as a failed production deployment and
+  # a rollback. Building here moves that failure to the pull request.
+  # ---------------------------------------------------------------------
+  docker:
+    name: Docker image builds
+    runs-on: ubuntu-latest
+
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the backend image
+        run: docker build -t workmind-backend:ci .
+
+      - name: Report image size
+        run: |
+          SIZE=$(docker image inspect workmind-backend:ci --format '{{.Size}}')
+          echo "Image size: $((SIZE / 1024 / 1024)) MB"
+
+  # ---------------------------------------------------------------------
+  # Deploy to Elastic Beanstalk.
+  #
+  # Reached only when: both CI jobs passed, the image built, backend files
+  # actually changed, and this is a push to main. `environment: production`
+  # then holds the job until a reviewer approves it -- and is also what makes
+  # the OIDC subject claim read
+  #   repo:<owner>/<repo>:environment:production
+  # which is what the IAM role's trust policy requires. A push to main on its
+  # own cannot assume the role.
+  #
+  # Note that a skipped `docker` job skips this one automatically, so the
+  # path filter is enforced twice over.
+  # ---------------------------------------------------------------------
+  deploy:
+    name: Deploy to Elastic Beanstalk
+    runs-on: ubuntu-latest
+
+    needs: [backend, frontend, docker, changes]
+    if: >-
+      github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && needs.changes.outputs.backend == 'true'
+
+    environment: production
+
+    # Never two deployments at once. Cancelling mid-deploy on a single
+    # instance is how an environment ends up reporting that "some instances
+    # may have deployed the new application version".
+    concurrency:
+      group: eb-deploy
+      cancel-in-progress: false
+
+    permissions:
+      id-token: write
+      contents: read
+
+    timeout-minutes: 60
+
+    env:
+      AWS_REGION: ap-south-1
+      EB_APPLICATION: WorkMind
+      EB_ENVIRONMENT: workmind-api
+      # VERIFY THIS against S3 -> Buckets. It is the bucket Elastic Beanstalk
+      # created for source bundles, and the only value here not confirmed
+      # against a running resource.
+      EB_BUCKET: elasticbeanstalk-ap-south-1-971671216610
+      DEPLOY_ROLE: arn:aws:iam::971671216610:role/workmind-github-deploy
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute the version label
+        id: version
+        run: echo "label=v15-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      # Staged by explicit copy rather than zipping the tree with exclusions.
+      # An include list cannot accidentally ship .env, credentials.json or
+      # token.json; an exclusion list ships them the moment a pattern is
+      # missed.
+      - name: Stage the source bundle
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/bundle"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/data"
+
+          cp Dockerfile docker-entrypoint.sh requirements.txt alembic.ini .dockerignore "$STAGE/"
+          cp -r server alembic .platform "$STAGE/"
+          cp data/evaluation_questions.json data/agent_evaluation_questions.json "$STAGE/data/"
+
+          find "$STAGE" -name '__pycache__' -type d -prune -exec rm -rf {} +
+          find "$STAGE" -name '*.pyc' -delete
+
+      - name: Create and verify the ZIP
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/bundle"
+          ZIP="$RUNNER_TEMP/bundle.zip"
+
+          rm -f "$ZIP"
+          (cd "$STAGE" && zip -r -q "$ZIP" .)
+
+          # Captured once rather than re-run per path. Also avoids a pipe:
+          # grep -q exits on its first match, and under pipefail a producer
+          # killed by the resulting SIGPIPE turns a successful match into
+          # exit 141 -- which would report a present file as MISSING.
+          LIST="$(unzip -l "$ZIP")"
+
+          echo "--- required entries ---"
+          for path in Dockerfile docker-entrypoint.sh requirements.txt alembic.ini \
+                      .dockerignore server/main.py alembic/env.py \
+                      .platform/nginx/conf.d/proxy_timeout.conf \
+                      .platform/nginx/conf.d/upload_size.conf \
+                      data/evaluation_questions.json \
+                      data/agent_evaluation_questions.json; do
+            if grep -qF -- " $path" <<<"$LIST"; then
+              echo "OK       $path"
+            else
+              echo "MISSING  $path"
+              exit 1
+            fi
+          done
+
+          # A missing .platform directory would deploy successfully and then
+          # silently revert proxy_read_timeout to 60s and client_max_body_size
+          # to 1 MB, so it is checked above rather than assumed.
+
+          echo "--- nothing secret ---"
+          for bad in .env credentials.json token.json; do
+            if grep -qF -- "$bad" <<<"$LIST"; then
+              echo "REFUSING TO DEPLOY: $bad is in the bundle"
+              exit 1
+            fi
+          done
+
+          echo "--- size ---"
+          du -h "$ZIP"
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: github-actions-${{ github.run_id }}
+
+      - name: Upload the bundle
+        env:
+          LABEL: ${{ steps.version.outputs.label }}
+        run: |
+          set -euo pipefail
+          aws s3 cp "$RUNNER_TEMP/bundle.zip" \
+            "s3://${EB_BUCKET}/${EB_APPLICATION}/${LABEL}.zip"
+
+      - name: Create the application version
+        env:
+          LABEL: ${{ steps.version.outputs.label }}
+        run: |
+          set -euo pipefail
+
+          # Re-runs must work. The label is derived from the commit SHA, so a
+          # version that already carries it was built from identical sources
+          # and can be reused; creating it again would fail with "Application
+          # Version already exists" before update-environment is ever reached.
+          #
+          # The lookup is allowed to fail: if DescribeApplicationVersions is
+          # not granted on the deploy role, this falls through to the create
+          # below, which reports a genuine duplicate loudly on its own.
+          EXISTING="$(aws elasticbeanstalk describe-application-versions \
+            --application-name "$EB_APPLICATION" \
+            --version-labels "$LABEL" \
+            --region "$AWS_REGION" \
+            --query 'ApplicationVersions[0].VersionLabel' \
+            --output text 2>/dev/null || echo LOOKUP_FAILED)"
+
+          if [ "$EXISTING" = "$LABEL" ]; then
+            echo "$LABEL already exists; reusing it (same commit, same sources)."
+            exit 0
+          fi
+
+          if [ "$EXISTING" = "LOOKUP_FAILED" ]; then
+            echo "Could not check for an existing version; continuing to create."
+          fi
+
+          # The description carries the SHA only. A commit message is
+          # attacker-influenced text and has no business being interpolated
+          # into a shell command in a job that holds AWS credentials.
+          aws elasticbeanstalk create-application-version \
+            --application-name "$EB_APPLICATION" \
+            --version-label "$LABEL" \
+            --description "GitHub Actions run ${GITHUB_RUN_ID} for ${GITHUB_SHA}" \
+            --source-bundle "S3Bucket=${EB_BUCKET},S3Key=${EB_APPLICATION}/${LABEL}.zip" \
+            --region "$AWS_REGION"
+
+      - name: Deploy
+        env:
+          LABEL: ${{ steps.version.outputs.label }}
+        run: |
+          set -euo pipefail
+          aws elasticbeanstalk update-environment \
+            --application-name "$EB_APPLICATION" \
+            --environment-name "$EB_ENVIRONMENT" \
+            --version-label "$LABEL" \
+            --region "$AWS_REGION"
+
+      # Without this the job would go green on "Elastic Beanstalk accepted the
+      # request", which is not the same as a working deployment -- the failed
+      # manual attempt was accepted too, and then rolled back.
+      - name: Wait for the environment to settle
+        env:
+          LABEL: ${{ steps.version.outputs.label }}
+        run: |
+          set -euo pipefail
+
+          describe() {
+            aws elasticbeanstalk describe-environments \
+              --application-name "$EB_APPLICATION" \
+              --environment-names "$EB_ENVIRONMENT" \
+              --region "$AWS_REGION" \
+              --query 'Environments[0].[Status,Health,VersionLabel]' \
+              --output text
+          }
+
+          # Phase 1: wait for the update to actually begin. Immediately after
+          # update-environment the status is still Ready on the OLD version,
+          # which would otherwise read as a rollback and fail the job.
+          echo "Waiting for the update to start..."
+          for _ in $(seq 1 18); do
+            read -r STATUS HEALTH VERSION <<<"$(describe)"
+            echo "  status=$STATUS health=$HEALTH version=$VERSION"
+            [ "$STATUS" != "Ready" ] && break
+            [ "$VERSION" = "$LABEL" ] && break
+            sleep 10
+          done
+
+          # Phase 2: wait for it to finish. The on-instance image build is the
+          # slow part, so this allows 40 minutes.
+          echo "Waiting for the deployment to finish..."
+          GRACE=0
+          for _ in $(seq 1 120); do
+            read -r STATUS HEALTH VERSION <<<"$(describe)"
+            echo "  status=$STATUS health=$HEALTH version=$VERSION"
+
+            if [ "$STATUS" = "Ready" ]; then
+              if [ "$VERSION" != "$LABEL" ]; then
+                echo "FAILED: environment is serving $VERSION, not $LABEL -- it rolled back."
+                exit 1
+              fi
+
+              if [ "$HEALTH" = "Green" ]; then
+                echo "Deployed $LABEL successfully."
+                exit 0
+              fi
+
+              # Ready, on the right version, health not caught up yet. EB
+              # reports Grey or Yellow for a minute or two after an
+              # All-at-Once deploy while its own checks re-establish, and the
+              # container's HEALTHCHECK has a 60s start period -- so this is
+              # the normal path through a good deployment, not a failure.
+              GRACE=$((GRACE + 1))
+              if [ "$GRACE" -ge 30 ]; then
+                echo "FAILED: $LABEL deployed but health is still $HEALTH after 10 minutes."
+                exit 1
+              fi
+
+              echo "  deployed; waiting for Green ($GRACE/30)"
+            fi
+
+            sleep 20
+          done
+
+          echo "FAILED: timed out waiting for the environment to become Ready."
+          exit 1
+
+      - name: Show recent errors on failure
+        if: failure()
+        run: |
+          aws elasticbeanstalk describe-events \
+            --application-name "$EB_APPLICATION" \
+            --environment-name "$EB_ENVIRONMENT" \
+            --severity ERROR \
+            --max-items 20 \
+            --region "$AWS_REGION" \
+            --query 'Events[].[EventDate,Message]' \
+            --output text || true
