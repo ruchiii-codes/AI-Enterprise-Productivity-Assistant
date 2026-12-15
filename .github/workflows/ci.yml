@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A manual re-deploy of main, with no code change: recovering from a
+  # rolled-back version, or exercising the pipeline itself. It still passes
+  # through the production approval gate and the same OIDC role.
+  workflow_dispatch:
 
 # Read-only by default. The deploy job raises its own permissions to include
 # id-token: write, which is what lets it exchange a GitHub OIDC token for
@@ -102,6 +106,14 @@ jobs:
         run: |
           set -euo pipefail
 
+          # A manual run is an explicit request to deploy whatever main holds,
+          # so there is nothing to compare against.
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "Manual run; treating this as a backend change."
+            exit 0
+          fi
+
           if [ "$EVENT_NAME" = "pull_request" ]; then
             BASE="$PR_BASE"
           else
@@ -183,8 +195,8 @@ jobs:
 
     needs: [backend, frontend, docker, changes]
     if: >-
-      github.event_name == 'push'
-      && github.ref == 'refs/heads/main'
+      github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
       && needs.changes.outputs.backend == 'true'
 
     environment: production
@@ -206,9 +218,10 @@ jobs:
       AWS_REGION: ap-south-1
       EB_APPLICATION: WorkMind
       EB_ENVIRONMENT: workmind-api
-      # VERIFY THIS against S3 -> Buckets. It is the bucket Elastic Beanstalk
-      # created for source bundles, and the only value here not confirmed
-      # against a running resource.
+      # The bucket Elastic Beanstalk created for source bundles. EB's own
+      # service role can read it, which is why the bundle goes here rather
+      # than to a bucket of our own: create-application-version makes EB
+      # fetch the object itself.
       EB_BUCKET: elasticbeanstalk-ap-south-1-971671216610
       DEPLOY_ROLE: arn:aws:iam::971671216610:role/workmind-github-deploy
 
@@ -415,6 +428,42 @@ jobs:
           done
 
           echo "FAILED: timed out waiting for the environment to become Ready."
+          exit 1
+
+      # Green means Elastic Beanstalk's own health checks pass. This confirms
+      # the thing that actually matters: the deployed application answers an
+      # HTTP request and can still reach RDS. /health returns
+      # {"status":"running","database":"ok"} on success and a 503 otherwise,
+      # so curl -fsS fails closed on a degraded instance.
+      #
+      # The hostname comes from the describe-environments call already in use,
+      # so this needs no extra configuration and no extra permission.
+      - name: Verify the application responds
+        run: |
+          set -euo pipefail
+
+          CNAME="$(aws elasticbeanstalk describe-environments \
+            --application-name "$EB_APPLICATION" \
+            --environment-names "$EB_ENVIRONMENT" \
+            --region "$AWS_REGION" \
+            --query 'Environments[0].CNAME' \
+            --output text)"
+
+          echo "Probing http://${CNAME}/health"
+
+          for attempt in $(seq 1 10); do
+            BODY="$(curl -fsS --max-time 15 "http://${CNAME}/health" || true)"
+
+            if grep -qF '"database":"ok"' <<<"$BODY"; then
+              echo "OK: $BODY"
+              exit 0
+            fi
+
+            echo "  attempt ${attempt}/10: ${BODY:-no usable response}"
+            sleep 15
+          done
+
+          echo "FAILED: /health never reported a reachable database."
           exit 1
 
       - name: Show recent errors on failure
