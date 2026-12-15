@@ -130,19 +130,13 @@ For the detailed architecture, see [Architecture Documentation](docs/architectur
 
 ## Multi-Tool Workflows
 
-WorkMind can combine multiple tools in a single request.
+WorkMind can chain tools in a single request:
 
-**GitHub → Gmail**
-
-Find my recent GitHub activity and email me a summary.
-
-**Calendar → Gmail**
-
-Check my calendar for tomorrow and email me a summary.
-
-**Gmail → Calendar**
-
-Find my recent WorkMind emails and add a summary to my calendar.
+| Workflow | Example |
+|---|---|
+| GitHub → Gmail | *Find my recent GitHub activity and email me a summary.* |
+| Calendar → Gmail | *Check my calendar for tomorrow and email me a summary.* |
+| Gmail → Calendar | *Find my recent WorkMind emails and add a summary to my calendar.* |
 
 ---
 
@@ -259,71 +253,44 @@ builds is public. See [frontend/README.md](frontend/README.md).
 
 ## Known Limitations
 
-Measured against the deployed system rather than the design, and listed here
-because knowing where a system is weak is part of running it.
+Measured against the deployed system, not the design.
 
-**Hybrid retrieval is semantic-only in practice.** The BM25 index is built in
-process memory at upload time, so it is lost on every restart and replaced —
-not extended — by each new upload. Retrieval therefore runs on embeddings
-alone unless a document was uploaded since the container last started.
+**Hybrid retrieval is semantic-only in practice.** The BM25 index lives in
+process memory and is rebuilt — not extended — by each upload, so it is empty
+after any restart and retrieval runs on embeddings alone.
 
-**Reranking currently has no effect on the final ordering.** The cross-encoder
-returns unbounded logits, measured between −11.5 and −11.0 on this content
-against a `min_score` floor of 0.1 — so the floor admits nothing and the
-ordering falls through to vector distance. Reranking is also explicitly not
-allowed to *shrink* the context: whatever the distance filter accepted is kept
-while a slot remains. It used to be allowed to, which meant a floor that is
-not comparable across content was deciding how much context the model
-received.
+**Reranking does not change the final ordering.** The cross-encoder returns
+unbounded logits, measured between −11.5 and −11.0 on this content, against a
+`min_score` floor of 0.1. Nothing clears the floor, so ordering falls through
+to vector distance.
 
-**Source attribution is best-effort.** The model is asked to declare which
-documents it used, and the declaration is validated against the retrieved
-context. When it omits or mangles that declaration — which happens more often
-on long, multi-part questions — the system falls back to citing everything
-retrieved. It never drops a correct citation, but it does sometimes list a
-document the answer did not rely on.
+**Source attribution is best-effort.** The model declares which documents it
+used and that declaration is validated against the retrieved context. When it
+omits or mangles the declaration, the system cites everything retrieved — it
+never drops a correct citation, but it can list an unused one.
 
-**Routing is corrected deterministically, not trusted.** The planner is an
-LLM, and three of its decisions are now overridden in code rather than
-prompted for. It has been observed returning `direct_llm` for document
-questions despite being told documents were present; when documents exist,
-retrieval runs regardless, and the turn answers generally only if that search
-finds nothing. It also cannot represent a request naming two integrations —
-its schema has room for one tool — so "find my GitHub activity and email me a
-summary" is matched in code and routed to the chained workflow. The cost of
-the first override is roughly 15–20 seconds added to general questions asked
-in a conversation that holds documents.
+**Planner routing is corrected in code, not trusted.** The LLM planner returns
+`direct_llm` for document questions, and cannot express a request naming two
+integrations, so both cases are overridden deterministically. The first
+override adds roughly 15–20 seconds to general questions asked in a
+conversation that holds documents.
 
 **Latency, and a thin timeout margin.** A document-grounded turn makes five
-sequential LLM calls and typically completes in 15–30 seconds. Each call is
-bounded at 45 seconds while the proxy chain in front of the app allows 120, so
-a turn in which several calls run slow can exhaust the request before the
-answer is written. Multi-query expansion and HyDE are independent and could
-run concurrently; they do not.
+sequential LLM calls, typically 15–30 seconds. Each call is capped at 45
+seconds against the 120 the proxy chain allows, so several slow calls can
+exhaust the request. Multi-query expansion and HyDE could run concurrently;
+they do not.
 
-**Retrieval tuning is corpus-specific.** The distance cutoff (1.8) and the
-seven-chunk context budget were tuned against the evaluation set in
-`data/evaluation_questions.json`. A different corpus would need them
-re-measured.
+**Retrieval tuning is corpus-specific.** The 1.8 distance cutoff and the
+seven-chunk context budget were tuned against `data/evaluation_questions.json`
+and would need re-measuring on a different corpus.
 
-**Single-instance assumptions.** Rate limiting keeps its counters in process
-memory unless `REDIS_URL` is set, so configured limits multiply by the number
-of workers and instances.
-
----
-
-## Documentation
-
-| Document | Description |
-|---|---|
-| [Architecture](docs/architecture.md) | RAG, agents, integrations, MCP, evaluation, and security |
-| [Deployment](docs/deployment.md) | AWS deployment and production configuration |
+**Rate limiting is per process.** Counters live in memory unless `REDIS_URL`
+is set, so configured limits multiply by the number of workers and instances.
 
 ---
 
 ## Deployment
-
-WorkMind runs on AWS.
 
 ```text
           React Frontend                    FastAPI Backend
@@ -333,7 +300,7 @@ WorkMind runs on AWS.
                                                    │
                                                    ▼
                                            Elastic Beanstalk
-                                             (Docker, ALB)
+                                        (Docker, single instance)
                                                    │
                               ┌────────────────────┼────────────┐
                               ▼                    ▼            ▼
